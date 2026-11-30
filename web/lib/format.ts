@@ -19,32 +19,51 @@ export function sqliteToMs(s: string | null | undefined): number {
   return new Date(s.replace(" ", "T") + "Z").getTime();
 }
 
+const TIME_FMT = new Intl.DateTimeFormat("en-US", { hour: "2-digit", minute: "2-digit" });
+const DATE_FMT = new Intl.DateTimeFormat("en-US", { day: "numeric", month: "short" });
+const DATE_YEAR_FMT = new Intl.DateTimeFormat("en-US", {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+});
+
+// Cache today's midnight boundary for up to 1s so tight grid renders (hundreds of cards)
+// avoid constructing `new Date()` + calendar strings per card.
+let _dayStamp = 0;
+let _todayStart = 0;
+let _yestStart = 0;
+let _curYear = 0;
+
+function getDayBounds(nowMs: number) {
+  if (nowMs - _dayStamp > 1000 || _todayStart === 0) {
+    const now = new Date(nowMs);
+    _curYear = now.getFullYear();
+    _todayStart = new Date(_curYear, now.getMonth(), now.getDate()).getTime();
+    _yestStart = _todayStart - 86400000;
+    _dayStamp = nowMs;
+  }
+  return { todayStart: _todayStart, yestStart: _yestStart, curYear: _curYear };
+}
+
 export function fmtDate(ts: number): string {
+  const nowMs = Date.now();
+  const { todayStart, yestStart, curYear } = getDayBounds(nowMs);
   const d = new Date(ts);
-  const now = new Date();
-  const sameDay = d.toDateString() === now.toDateString();
-  const yest = new Date(now);
-  yest.setDate(now.getDate() - 1);
-  if (sameDay)
-    return "Today, " + d.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
-  if (d.toDateString() === yest.toDateString()) return "Yesterday";
-  const diff = (now.getTime() - ts) / 86400000;
-  if (diff < 7) return Math.floor(diff) + " days ago";
-  return d.toLocaleDateString("en-US", {
-    day: "numeric",
-    month: "short",
-    year: d.getFullYear() === now.getFullYear() ? undefined : "numeric",
-  });
+  if (ts >= todayStart && ts < todayStart + 86400000) {
+    return "Today, " + TIME_FMT.format(d);
+  }
+  if (ts >= yestStart && ts < todayStart) return "Yesterday";
+  const diff = (nowMs - ts) / 86400000;
+  if (diff >= 0 && diff < 7) return Math.floor(diff) + " days ago";
+  return d.getFullYear() === curYear ? DATE_FMT.format(d) : DATE_YEAR_FMT.format(d);
 }
 
 export function relGroup(ts: number): string {
-  const d = new Date(ts);
-  const now = new Date();
-  const diff = (now.getTime() - ts) / 86400000;
-  if (d.toDateString() === now.toDateString()) return "Today";
-  const yest = new Date(now);
-  yest.setDate(now.getDate() - 1);
-  if (d.toDateString() === yest.toDateString()) return "Yesterday";
+  const nowMs = Date.now();
+  const { todayStart, yestStart } = getDayBounds(nowMs);
+  if (ts >= todayStart && ts < todayStart + 86400000) return "Today";
+  if (ts >= yestStart && ts < todayStart) return "Yesterday";
+  const diff = (nowMs - ts) / 86400000;
   if (diff < 7) return "This week";
   if (diff < 30) return "This month";
   return "Older";

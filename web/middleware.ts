@@ -13,9 +13,14 @@ export async function middleware(req: NextRequest) {
   const token = req.cookies.get(AUTH_COOKIE)?.value;
   if (token && token === (await sha256Hex(pw))) return NextResponse.next();
 
+  if (pathname.startsWith("/api/")) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
   const url = req.nextUrl.clone();
   url.pathname = "/login";
-  url.searchParams.set("from", pathname);
+  url.search = "";
+  url.searchParams.set("from", `${pathname}${req.nextUrl.search}`);
   return NextResponse.redirect(url);
 }
 

@@ -6,6 +6,8 @@ import { fileTypeFor } from "@/lib/fileType";
 import { parseMediaQuality, parseTitle } from "@/lib/version";
 import type { DriveFile, Tag, Folder } from "@/lib/types";
 
+const NAME_COLLATOR = new Intl.Collator("en", { numeric: true });
+
 /* ---- Group by (Windows-Explorer-style section grouping) ----
    Splits the visible files into labelled sections. Items keep the active sort order
    within each section; grouping is suppressed while searching. */
@@ -77,7 +79,7 @@ export function buildGroups(
   // Alphabetical, with the catch-all bucket ("#" / "Untagged") pinned last.
   const catchAll = key === "tag" ? "Untagged" : "#";
   const labels = [...groups.keys()].sort((a, b) =>
-    a === catchAll ? 1 : b === catchAll ? -1 : a.localeCompare(b, "en", { numeric: true })
+    a === catchAll ? 1 : b === catchAll ? -1 : NAME_COLLATOR.compare(a, b)
   );
   return labels.map((l) => ({ label: l, items: groups.get(l)! }));
 }
@@ -93,7 +95,7 @@ export const SORTS: Record<string, { label: string; fn: (a: DriveFile, b: DriveF
   },
   name: {
     label: "Name",
-    fn: (a, b, order) => (order === "asc" ? a.name.localeCompare(b.name, "en", { numeric: true }) : b.name.localeCompare(a.name, "en", { numeric: true })),
+    fn: (a, b, order) => (order === "asc" ? NAME_COLLATOR.compare(a.name, b.name) : NAME_COLLATOR.compare(b.name, a.name)),
   },
   size: {
     label: "Size",

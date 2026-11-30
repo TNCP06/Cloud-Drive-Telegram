@@ -1,7 +1,7 @@
 "use client";
 
 import Image from "next/image";
-import { useEffect, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { Icon } from "@/lib/icons";
 import { Chip } from "./FileViews";
 import { fileTypeFor, displayName } from "@/lib/fileType";
@@ -39,7 +39,7 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
   );
 }
 
-export function DetailsPane({
+function DetailsPaneComponent({
   item,
   folder = null,
   folderStat = null,
@@ -58,11 +58,13 @@ export function DetailsPane({
   onClose: () => void;
   onJumpToFolder?: (folderId: number | null) => void;
 }) {
+  const tagMap = useMemo(() => new Map<number, Tag>(tags.map((t) => [t.id, t])), [tags]);
+  const folderMap = useMemo(() => new Map<number, Folder>(folders.map((f) => [f.id, f])), [folders]);
   const ft = item ? fileTypeFor(item) : null;
   const itemTags = item
-    ? (item.tags.map((id) => tags.find((t) => t.id === id)).filter(Boolean) as Tag[])
+    ? (item.tags.map((id) => tagMap.get(id)).filter(Boolean) as Tag[])
     : [];
-  const parentFolder = item?.folderId != null ? folders.find((f) => f.id === item.folderId) : null;
+  const parentFolder = item?.folderId != null ? folderMap.get(item.folderId) ?? null : null;
   const locationName = item ? (parentFolder ? parentFolder.name : "Root") : "";
 
   return (
@@ -176,3 +178,4 @@ export function DetailsPane({
     </aside>
   );
 }
+export const DetailsPane = memo(DetailsPaneComponent);

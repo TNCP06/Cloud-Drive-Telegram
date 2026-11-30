@@ -6,7 +6,17 @@ import { useLiveRefresh } from "@/lib/useLiveRefresh";
 import { Icon } from "@/lib/icons";
 import { fmtSize } from "@/lib/format";
 import { TAG_COLORS } from "@/lib/kinds";
-import type { DriveFile, Tag, Folder } from "@/lib/types";
+import type {
+  DriveFile,
+  DriveScopeResponse,
+  DriveShell,
+  DriveSpace,
+  DriveView,
+  Folder,
+  FolderStat,
+  Tag,
+} from "@/lib/types";
+import { buildScopeKey } from "@/lib/driveScope";
 import {
   type GroupKey,
   GROUP_OPTIONS,
@@ -85,7 +95,8 @@ import {
 import { useUpload } from "./UploadProvider";
 import { DEFAULT_PART_MB } from "@/lib/uploadClient";
 
-type View = "all" | "recent" | "starred" | "trash" | "tag";
+type View = DriveView;
+const INITIAL_RENDER_BATCH = 60;
 
 /* ---- Unified selection keys ----
    Files and folders share one selection model so they behave identically (Ctrl/Shift
@@ -99,12 +110,7 @@ const isItemKey = (k: SelKey) => k.charCodeAt(0) === 105; // 'i'
 const keyId = (k: SelKey) => Number(k.slice(2));
 
 /** Recursive content counts for a folder (excludes trashed items). */
-export type FolderStat = {
-  items: number;
-  subfolders: number;
-  directItems: number;
-  directSubfolders: number;
-};
+export type { FolderStat };
 
 // Bot deep link for download (NEXT_PUBLIC_* is available on the client).
 const BOT_USERNAME = process.env.NEXT_PUBLIC_BOT_USERNAME;
@@ -114,15 +120,11 @@ const deepLink = (slug: string): string | null =>
 /**
  * If targetFolderId is an ancestor of fromFolderId, returns the immediate child
  * folder ID under targetFolderId along the path down to fromFolderId.
- * e.g., if path is Root (null) -> A (1) -> B (2) -> C (3):
- * findChildUnderAncestor(null, 3, folders) => 1
- * findChildUnderAncestor(1, 3, folders) => 2
- * findChildUnderAncestor(2, 3, folders) => 3
  */
 function findChildUnderAncestor(
   targetFolderId: number | null,
   fromFolderId: number | null,
-  folderList: Folder[]
+  folderById: Map<number, Folder>
 ): number | null {
   if (fromFolderId == null) return null;
   let cur: number | null = fromFolderId;
@@ -130,7 +132,7 @@ function findChildUnderAncestor(
   while (cur != null) {
     if (visited.has(cur)) break;
     visited.add(cur);
-    const f = folderList.find((x) => x.id === cur);
+    const f = folderById.get(cur);
     if (!f) break;
     if (f.parentId === targetFolderId) {
       return f.id;
@@ -140,62 +142,62 @@ function findChildUnderAncestor(
   return null;
 }
 
-export function DriveApp({
-  files: baseFiles,
-  tags,
-  folders: baseFolders = [],
-  initialView = "all",
-  space = "main",
-  privUnlocked = false,
-}: {
+type ScopeState = {
+  scopeKey: string;
   files: DriveFile[];
-  tags: Tag[];
-  folders?: Folder[];
+  hasMore: boolean;
+  totalCount: number;
+  sortKey: string;
+};
+
+export interface DriveAppProps {
+  initialShell: DriveShell;
+  initialScope: DriveScopeResponse;
   initialView?: View;
-  space?: "main" | "private";
+  initialFolderId?: number | null;
+  initialTag?: number | null;
+  initialQuery?: string;
+  initialPreviewId?: number | null;
+  initialPreviewItem?: DriveFile | null;
+  initialPrefs?: LayoutPrefs;
+  space?: DriveSpace;
   // Whether the current request already carries a valid Private unlock cookie (the
   // server checks it; this only decides whether the UI prompts for the PIN first).
   privUnlocked?: boolean;
-}) {
+}
+
+export function DriveApp({
+  initialShell,
+  initialScope,
+  initialView = "all",
+  initialFolderId = null,
+  initialTag = null,
+  initialQuery = "",
+  initialPreviewId = null,
+  initialPreviewItem = null,
+  initialPrefs = DEFAULT_PREFS,
+  space = "main",
+  privUnlocked = false,
+}: DriveAppProps) {
   const router = useRouter();
   const isPrivate = space === "private";
-  // Optimistic overlays — every downstream read of `files`/`folders` sees these.
-  const [files, optimizeFiles] = useOptimistic(baseFiles, fileReducer);
-  const [folders, optimizeFolders] = useOptimistic(baseFolders, folderReducer);
-  const tagMap = useMemo(() => new Map<number, Tag>(tags.map((t) => [t.id, t])), [tags]);
   const [view, setView] = useState<View>(initialView);
-  const [activeTag, setActiveTag] = useState<number | null>(null);
-  const [searchInputValue, setSearchInputValue] = useState("");
-  const [query, setQuery] = useState("");
+  const [activeTag, setActiveTag] = useState<number | null>(initialTag);
+  const [currentFolderId, setCurrentFolderId] = useState<number | null>(initialFolderId);
+  const [searchInputValue, setSearchInputValue] = useState(initialQuery);
+  const [query, setQuery] = useState(initialQuery);
+  const [previewId, setPreviewId] = useState<number | null>(initialPreviewId);
+  const [renderLimit, setRenderLimit] = useState(INITIAL_RENDER_BATCH);
+  const [loadingScope, setLoadingScope] = useState(false);
+  const [showScopeLoader, setShowScopeLoader] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
 
-  // Debounce search query to keep typing at 60 FPS and avoid heavy O(N) re-sort/re-group on every keystroke
-  useEffect(() => {
-    if (!searchInputValue) {
-      setQuery("");
-      return;
-    }
-    const timer = setTimeout(() => {
-      setQuery(searchInputValue);
-    }, 250);
-    return () => clearTimeout(timer);
-  }, [searchInputValue]);
-
-  const resetSearch = useCallback(() => {
-    setSearchInputValue("");
-    setQuery("");
-  }, []);
-  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
-  const [navOpen, setNavOpen] = useState(false);
-  const [sortMenu, setSortMenu] = useState<HTMLElement | null>(null);
-  const [groupMenu, setGroupMenu] = useState<HTMLElement | null>(null);
-
-  /* ---- layout & view preferences (persisted to localStorage) ----
-     Start from defaults (server + first client paint match), then hydrate the saved
-     prefs after mount so there's no SSR class mismatch. */
-  const [prefs, setPrefs] = useState<LayoutPrefs>(DEFAULT_PREFS);
+  /* ---- layout & view preferences (persisted to localStorage + SSR cookie) ---- */
+  const [prefs, setPrefs] = useState<LayoutPrefs>(initialPrefs);
   const [viewMenu, setViewMenu] = useState<HTMLElement | null>(null);
   useEffect(() => {
-    setPrefs(loadPrefs());
+    const saved = loadPrefs();
+    setPrefs((prev) => (JSON.stringify(prev) === JSON.stringify(saved) ? prev : saved));
   }, []);
   const updatePrefs = (patch: Partial<LayoutPrefs> | ((prev: LayoutPrefs) => Partial<LayoutPrefs>)) =>
     setPrefs((p) => {
@@ -204,14 +206,6 @@ export function DriveApp({
       savePrefs(next);
       return next;
     });
-
-  const [menu, setMenu] = useState<{ anchor: HTMLElement; item: DriveFile } | null>(null);
-  const [previewId, setPreviewId] = useState<number | null>(null);
-  const [manageTags, setManageTags] = useState(false);
-
-  // Folder states. `folderHistory` is the back-stack of visited folders (drives the
-  // Backspace "go back" shortcut); navigation always goes through `goToFolder`.
-  const [currentFolderId, setCurrentFolderId] = useState<number | null>(null);
 
   const currentLayoutKey = view === "all" ? (currentFolderId?.toString() || "root") : view;
   const layout = prefs.folderLayouts?.[currentLayoutKey] || prefs.layout;
@@ -225,34 +219,374 @@ export function DriveApp({
   const groupBy = activeFolderGroup ?? (view === "recent" ? "modified" : prefs.groupBy);
   const groupVersions = prefs.groupVersions;
 
-  const setSort = (key: string, order?: SortOrder) =>
-    updatePrefs((p) => {
-      const curKey = view === "all" ? (currentFolderId?.toString() || "root") : view;
-      const nextOrder = order || p.folderSorts?.[curKey]?.sortOrder || (key === "name" || key === "kind" ? "asc" : "desc");
-      return {
+  const activeScopeKey = buildScopeKey({
+    space,
+    view,
+    folderId: currentFolderId,
+    tagId: activeTag,
+    query,
+  });
+  const activeSortKey = `${sort}:${sortOrder}`;
+
+  const [shellState, setShellState] = useState<DriveShell>(initialShell);
+  const [scopeState, setScopeState] = useState<ScopeState>(() => ({
+    scopeKey: initialScope.scopeKey,
+    files: initialScope.files,
+    hasMore: initialScope.hasMore,
+    totalCount: initialScope.totalCount,
+    sortKey: activeSortKey,
+  }));
+
+  // Render-time sync when Next.js Server Actions / router.refresh() deliver fresh server props.
+  const [syncedProps, setSyncedProps] = useState({ shell: initialShell, scope: initialScope });
+  if (syncedProps.shell !== initialShell || syncedProps.scope !== initialScope) {
+    setSyncedProps({ shell: initialShell, scope: initialScope });
+    setShellState(initialShell);
+    if (initialScope.scopeKey === activeScopeKey) {
+      setScopeState({
+        scopeKey: initialScope.scopeKey,
+        files: initialScope.files,
+        hasMore: initialScope.hasMore,
+        totalCount: initialScope.totalCount,
+        sortKey: activeSortKey,
+      });
+      if (loadingScope) setLoadingScope(false);
+    }
+  }
+
+  // Optimistic overlays — every downstream read of `files`/`folders` sees these.
+  const [files, optimizeFiles] = useOptimistic(scopeState.files, fileReducer);
+  const [folders, optimizeFolders] = useOptimistic(shellState.folders, folderReducer);
+  const tags = shellState.tags;
+  const tagMap = useMemo(() => new Map<number, Tag>(tags.map((t) => [t.id, t])), [tags]);
+  const fileMap = useMemo(() => new Map<number, DriveFile>(files.map((f) => [f.id, f])), [files]);
+  const folderMap = useMemo(() => new Map<number, Folder>(folders.map((f) => [f.id, f])), [folders]);
+
+  const scopeCacheRef = useRef<Map<string, ScopeState>>(new Map());
+  const scopeAbortRef = useRef<AbortController | null>(null);
+  const activeScopeKeyRef = useRef(activeScopeKey);
+  activeScopeKeyRef.current = activeScopeKey;
+  const activeSortKeyRef = useRef(activeSortKey);
+  activeSortKeyRef.current = activeSortKey;
+  const navStateRef = useRef({ view, currentFolderId, activeTag, query, sort, sortOrder, previewId });
+  navStateRef.current = { view, currentFolderId, activeTag, query, sort, sortOrder, previewId };
+
+  // Avoid flashing a loading bar on fast (<120ms) folder switches.
+  useEffect(() => {
+    if (!loadingScope) {
+      setShowScopeLoader(false);
+      return;
+    }
+    const t = window.setTimeout(() => setShowScopeLoader(true), 120);
+    return () => window.clearTimeout(t);
+  }, [loadingScope]);
+
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  const [navOpen, setNavOpen] = useState(false);
+  const [sortMenu, setSortMenu] = useState<HTMLElement | null>(null);
+  const [groupMenu, setGroupMenu] = useState<HTMLElement | null>(null);
+  const [menu, setMenu] = useState<{ anchor: HTMLElement; item: DriveFile } | null>(null);
+  const [manageTags, setManageTags] = useState(false);
+
+  const syncUrl = useCallback(
+    (
+      next: {
+        view: View;
+        folderId: number | null;
+        tagId: number | null;
+        query: string;
+        previewId: number | null;
+      },
+      mode: "push" | "replace" = "push"
+    ) => {
+      if (typeof window === "undefined") return;
+      const url = new URL(window.location.href);
+      const isTrashPage = url.pathname === "/trash";
+      if (!isTrashPage && next.view !== "all") url.searchParams.set("view", next.view);
+      else url.searchParams.delete("view");
+
+      if ((next.view === "all" || next.view === "trash") && next.folderId != null) {
+        url.searchParams.set("folder", String(next.folderId));
+      } else {
+        url.searchParams.delete("folder");
+      }
+
+      if (next.view === "tag" && next.tagId != null) url.searchParams.set("tag", String(next.tagId));
+      else url.searchParams.delete("tag");
+
+      if (next.query.trim()) url.searchParams.set("q", next.query.trim());
+      else url.searchParams.delete("q");
+
+      if (next.previewId != null) url.searchParams.set("preview", String(next.previewId));
+      else url.searchParams.delete("preview");
+
+      const state = {
+        type: "drive",
+        view: next.view,
+        folderId: next.folderId,
+        tagId: next.tagId,
+        query: next.query,
+        previewId: next.previewId,
+      };
+      if (mode === "push") window.history.pushState(state, "", url.toString());
+      else window.history.replaceState(state, "", url.toString());
+    },
+    []
+  );
+
+  const fetchScope = useCallback(
+    async (
+      target: {
+        view: View;
+        folderId: number | null;
+        tagId: number | null;
+        query: string;
+        sort: string;
+        sortOrder: SortOrder;
+      },
+      opts?: { force?: boolean }
+    ) => {
+      const key = buildScopeKey({
+        space,
+        view: target.view,
+        folderId: target.folderId,
+        tagId: target.tagId,
+        query: target.query,
+      });
+      const targetSortKey = `${target.sort}:${target.sortOrder}`;
+      const cached = !opts?.force ? scopeCacheRef.current.get(key) : undefined;
+      if (cached && (!cached.hasMore || cached.sortKey === targetSortKey)) {
+        scopeAbortRef.current?.abort();
+        setLoadingScope(false);
+        setScopeState(cached);
+        return;
+      }
+
+      scopeAbortRef.current?.abort();
+      const ctl = new AbortController();
+      scopeAbortRef.current = ctl;
+      setLoadingScope(true);
+
+      try {
+        const qs = new URLSearchParams({
+          space,
+          view: target.view,
+          sort: target.sort,
+          order: target.sortOrder,
+          offset: "0",
+        });
+        if (target.folderId != null) qs.set("folder", String(target.folderId));
+        if (target.tagId != null) qs.set("tag", String(target.tagId));
+        if (target.query.trim()) qs.set("q", target.query.trim());
+
+        const res = await fetch(`/api/drive?${qs.toString()}`, {
+          signal: ctl.signal,
+          cache: "no-store",
+        });
+        if (res.status === 401) {
+          window.location.href = `/login?from=${encodeURIComponent(window.location.pathname + window.location.search)}`;
+          return;
+        }
+        if (!res.ok || ctl.signal.aborted) {
+          if (!ctl.signal.aborted) setToast("Failed to load folder contents.");
+          return;
+        }
+        const data = (await res.json()) as DriveScopeResponse;
+        if (ctl.signal.aborted) return;
+
+        const entry: ScopeState = {
+          scopeKey: data.scopeKey,
+          files: data.files,
+          hasMore: data.hasMore,
+          totalCount: data.totalCount,
+          sortKey: targetSortKey,
+        };
+        const cache = scopeCacheRef.current;
+        if (cache.size >= 24) {
+          const oldestKey = cache.keys().next().value;
+          if (oldestKey !== undefined) cache.delete(oldestKey);
+        }
+        cache.set(data.scopeKey, entry);
+        if (activeScopeKeyRef.current === data.scopeKey) {
+          setScopeState(entry);
+        }
+      } catch (err) {
+        if ((err as Error)?.name !== "AbortError") {
+          setToast("Failed to load folder contents.");
+        }
+      } finally {
+        if (scopeAbortRef.current === ctl) {
+          setLoadingScope(false);
+        }
+      }
+    },
+    [space]
+  );
+
+  const fetchScopeRef = useRef(fetchScope);
+  fetchScopeRef.current = fetchScope;
+
+  const loadMoreServerItems = useCallback(async () => {
+    if (loadingMore || !scopeState.hasMore) return;
+    setLoadingMore(true);
+    const cur = navStateRef.current;
+    const expectedKey = activeScopeKeyRef.current;
+    try {
+      const qs = new URLSearchParams({
+        space,
+        view: cur.view,
+        sort: cur.sort,
+        order: cur.sortOrder,
+        offset: String(scopeState.files.length),
+      });
+      if (cur.currentFolderId != null) qs.set("folder", String(cur.currentFolderId));
+      if (cur.activeTag != null) qs.set("tag", String(cur.activeTag));
+      if (cur.query.trim()) qs.set("q", cur.query.trim());
+
+      const res = await fetch(`/api/drive?${qs.toString()}`, { cache: "no-store" });
+      if (res.status === 401) {
+        window.location.href = `/login?from=${encodeURIComponent(window.location.pathname + window.location.search)}`;
+        return;
+      }
+      if (!res.ok || activeScopeKeyRef.current !== expectedKey) return;
+      const data = (await res.json()) as DriveScopeResponse;
+      if (activeScopeKeyRef.current !== expectedKey) return;
+
+      setScopeState((prev) => {
+        if (prev.scopeKey !== data.scopeKey) return prev;
+        const seen = new Set(prev.files.map((f) => f.id));
+        const merged = [...prev.files];
+        for (const f of data.files) {
+          if (!seen.has(f.id)) merged.push(f);
+        }
+        const nextEntry: ScopeState = {
+          scopeKey: prev.scopeKey,
+          files: merged,
+          hasMore: data.hasMore,
+          totalCount: data.totalCount,
+          sortKey: prev.sortKey,
+        };
+        scopeCacheRef.current.set(prev.scopeKey, nextEntry);
+        return nextEntry;
+      });
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [loadingMore, scopeState.hasMore, scopeState.files.length, space]);
+
+  // Seed / invalidate client cache whenever server props update (mutations or SSE drive_changed).
+  useEffect(() => {
+    scopeCacheRef.current.clear();
+    scopeCacheRef.current.set(initialScope.scopeKey, {
+      scopeKey: initialScope.scopeKey,
+      files: initialScope.files,
+      hasMore: initialScope.hasMore,
+      totalCount: initialScope.totalCount,
+      sortKey: activeSortKeyRef.current,
+    });
+    if (initialScope.scopeKey !== activeScopeKeyRef.current) {
+      const cur = navStateRef.current;
+      void fetchScopeRef.current(
+        {
+          view: cur.view,
+          folderId: cur.currentFolderId,
+          tagId: cur.activeTag,
+          query: cur.query,
+          sort: cur.sort,
+          sortOrder: cur.sortOrder,
+        },
+        { force: true }
+      );
+    }
+  }, [initialShell, initialScope]);
+
+  // Debounce search query to keep typing at 60 FPS and avoid heavy O(N) re-sort/re-group on every keystroke.
+  useEffect(() => {
+    const curQ = navStateRef.current.query;
+    if (searchInputValue === curQ) return;
+    if (!searchInputValue) {
+      setQuery("");
+      setRenderLimit(INITIAL_RENDER_BATCH);
+      const cur = navStateRef.current;
+      syncUrl({ view: cur.view, folderId: cur.currentFolderId, tagId: cur.activeTag, query: "", previewId: cur.previewId }, "replace");
+      void fetchScopeRef.current({
+        view: cur.view,
+        folderId: cur.currentFolderId,
+        tagId: cur.activeTag,
+        query: "",
+        sort: cur.sort,
+        sortOrder: cur.sortOrder,
+      });
+      return;
+    }
+    const timer = setTimeout(() => {
+      setQuery(searchInputValue);
+      setRenderLimit(INITIAL_RENDER_BATCH);
+      const cur = navStateRef.current;
+      syncUrl({ view: cur.view, folderId: cur.currentFolderId, tagId: cur.activeTag, query: searchInputValue, previewId: cur.previewId }, "replace");
+      void fetchScopeRef.current({
+        view: cur.view,
+        folderId: cur.currentFolderId,
+        tagId: cur.activeTag,
+        query: searchInputValue,
+        sort: cur.sort,
+        sortOrder: cur.sortOrder,
+      });
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchInputValue, syncUrl]);
+
+  const resetSearch = useCallback(() => {
+    setSearchInputValue("");
+    setQuery("");
+  }, []);
+
+  const setSort = (key: string, order?: SortOrder) => {
+    const curKey = view === "all" ? (currentFolderId?.toString() || "root") : view;
+    const nextOrder = order || prefs.folderSorts?.[curKey]?.sortOrder || (key === "name" || key === "kind" ? "asc" : "desc");
+    updatePrefs((p) => ({
+      sort: key,
+      sortOrder: nextOrder,
+      folderSorts: {
+        ...(p.folderSorts || {}),
+        [curKey]: { sort: key, sortOrder: nextOrder },
+      },
+    }));
+    if (scopeState.hasMore) {
+      void fetchScope({
+        view,
+        folderId: currentFolderId,
+        tagId: activeTag,
+        query,
         sort: key,
         sortOrder: nextOrder,
-        folderSorts: {
-          ...(p.folderSorts || {}),
-          [curKey]: { sort: key, sortOrder: nextOrder },
-        },
-      };
-    });
+      }, { force: true });
+    }
+  };
 
-  const setSortOrder = (next: "asc" | "desc" | ((o: "asc" | "desc") => "asc" | "desc")) =>
-    updatePrefs((p) => {
-      const curKey = view === "all" ? (currentFolderId?.toString() || "root") : view;
-      const curSort = p.folderSorts?.[curKey]?.sort || p.sort;
-      const prevOrder = p.folderSorts?.[curKey]?.sortOrder || p.sortOrder;
-      const nextOrder = typeof next === "function" ? next(prevOrder) : next;
-      return {
+  const setSortOrder = (next: "asc" | "desc" | ((o: "asc" | "desc") => "asc" | "desc")) => {
+    const curKey = view === "all" ? (currentFolderId?.toString() || "root") : view;
+    const curSort = prefs.folderSorts?.[curKey]?.sort || prefs.sort;
+    const prevOrder = prefs.folderSorts?.[curKey]?.sortOrder || prefs.sortOrder;
+    const nextOrder = typeof next === "function" ? next(prevOrder) : next;
+    updatePrefs((p) => ({
+      sortOrder: nextOrder,
+      folderSorts: {
+        ...(p.folderSorts || {}),
+        [curKey]: { sort: curSort, sortOrder: nextOrder },
+      },
+    }));
+    if (scopeState.hasMore) {
+      void fetchScope({
+        view,
+        folderId: currentFolderId,
+        tagId: activeTag,
+        query,
+        sort: curSort,
         sortOrder: nextOrder,
-        folderSorts: {
-          ...(p.folderSorts || {}),
-          [curKey]: { sort: curSort, sortOrder: nextOrder },
-        },
-      };
-    });
+      }, { force: true });
+    }
+  };
 
   const setGroupBy = (key: GroupKey) =>
     updatePrefs((p) => {
@@ -289,7 +623,7 @@ export function DriveApp({
     const segs: string[] = [];
     let cur = id;
     while (cur != null) {
-      const f = folders.find((x) => x.id === cur);
+      const f = folderMap.get(cur);
       if (!f) break;
       segs.unshift(f.name);
       cur = f.parentId;
@@ -342,8 +676,8 @@ export function DriveApp({
 
   // Folder navigation focus memory: remembers the last focused entry per folder,
   // and tracks pending focus restoration when popping back up the folder tree.
-  const foldersRef = useRef(folders);
-  foldersRef.current = folders;
+  const folderMapRef = useRef(folderMap);
+  folderMapRef.current = folderMap;
   const lastFolderFocusRef = useRef<Map<number | null, SelKey>>(new Map());
   const pendingRestoreKeyRef = useRef<SelKey | null>(null);
 
@@ -362,6 +696,10 @@ export function DriveApp({
     () => selected.filter((k) => !isItemKey(k)).map(keyId),
     [selected]
   );
+  const selectedAllStarred = useMemo(
+    () => selectedItemIds.length > 0 && selectedItemIds.every((id) => fileMap.get(id)?.starred),
+    [selectedItemIds, fileMap]
+  );
   const clearSelection = () => {
     setSelected([]);
     setSelectAnchor(null);
@@ -371,7 +709,7 @@ export function DriveApp({
 
   const applyFolderTransition = (targetId: number | null, fromId: number | null) => {
     // 1. If transitioning up to an ancestor, restore focus to the exited child folder
-    const childUnderAncestor = findChildUnderAncestor(targetId, fromId, foldersRef.current);
+    const childUnderAncestor = findChildUnderAncestor(targetId, fromId, folderMapRef.current);
     let restoreKey: SelKey | null = null;
     if (childUnderAncestor != null) {
       restoreKey = fk(childUnderAncestor);
@@ -437,13 +775,12 @@ export function DriveApp({
      optimistic overlay. The refresh is debounced (a bulk index emits many NOTIFYs) and skipped
      while a mutation transition is mid-flight (so it can't clobber an in-progress optimistic
      update). The connection itself is network-resilient — see lib/useLiveRefresh. */
-  const pendingRef = useRef(isPending);
-  pendingRef.current = isPending;
-  // Preview navigation is entirely client-side. Defer live RSC refreshes while the drawer is open,
-  // otherwise an unrelated NOTIFY/focus event can re-request the page data during photo switching.
+  // Preview navigation is entirely client-side. Defer live RSC refreshes while the drawer or
+  // an optimistic mutation is active so nothing disrupts playback or in-flight transitions;
+  // any notification received while paused flushes automatically once resumed.
   useLiveRefresh("drive", {
     debounceMs: 400,
-    canRefresh: () => !pendingRef.current && previewId == null,
+    paused: isPending || previewId != null,
   });
 
   const menuClosedTimeRef = useRef<number>(0);
@@ -455,13 +792,7 @@ export function DriveApp({
     previewClosedTimeRef.current = Date.now();
     setPreviewId(null);
     setDetailsOnly(false);
-    if (typeof window !== "undefined") {
-      const url = new URL(window.location.href);
-      if (url.searchParams.has("preview")) {
-        url.searchParams.delete("preview");
-        window.history.replaceState({ type: "folder", folderId: currentFolderId }, "", url.toString());
-      }
-    }
+    syncUrl({ view, folderId: currentFolderId, tagId: activeTag, query, previewId: null }, "replace");
   };
 
   const closeMenu = () => {
@@ -543,28 +874,15 @@ export function DriveApp({
   const currentFolderIdRef = useRef(currentFolderId);
   currentFolderIdRef.current = currentFolderId;
 
-  // Sync initial state from URL query params (for direct landing & refresh)
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const params = new URLSearchParams(window.location.search);
-    const folderParam = params.get("folder");
-    const previewParam = params.get("preview");
-    if (folderParam) {
-      const fId = Number(folderParam);
-      if (!isNaN(fId)) setCurrentFolderId(fId);
-    }
-    if (previewParam) {
-      const pId = Number(previewParam);
-      if (!isNaN(pId)) setPreviewId(pId);
-    }
-  }, []);
-
   // Listen to browser / hardware Back button (popstate)
   useEffect(() => {
     const handlePopState = () => {
       const params = new URLSearchParams(window.location.search);
       const prevParam = params.get("preview");
       const folderParam = params.get("folder");
+      const viewParam = params.get("view") as View | null;
+      const tagParam = params.get("tag");
+      const qParam = (params.get("q") ?? "").trim();
 
       // Preview state sync
       if (!prevParam && previewIdRef.current != null) {
@@ -575,12 +893,48 @@ export function DriveApp({
         if (!isNaN(pId)) setPreviewId(pId);
       }
 
-      // Folder state sync
-      const targetFolderId = folderParam ? Number(folderParam) : null;
-      if (targetFolderId !== currentFolderIdRef.current) {
-        const fromId = currentFolderIdRef.current;
+      const isTrashPage = window.location.pathname === "/trash";
+      const nextTag = tagParam && !isNaN(Number(tagParam)) ? Number(tagParam) : null;
+      const nextView: View = isTrashPage
+        ? "trash"
+        : viewParam && ["all", "recent", "starred", "trash", "tag"].includes(viewParam)
+        ? viewParam
+        : nextTag != null
+        ? "tag"
+        : "all";
+      const targetFolderId =
+        (nextView === "all" || nextView === "trash") && folderParam && !isNaN(Number(folderParam))
+          ? Number(folderParam)
+          : null;
+
+      const prevNav = navStateRef.current;
+      const scopeChanged =
+        nextView !== prevNav.view ||
+        targetFolderId !== prevNav.currentFolderId ||
+        nextTag !== prevNav.activeTag ||
+        qParam !== prevNav.query;
+
+      if (nextView !== prevNav.view) setView(nextView);
+      if (nextTag !== prevNav.activeTag) setActiveTag(nextTag);
+      if (qParam !== prevNav.query) {
+        setSearchInputValue(qParam);
+        setQuery(qParam);
+      }
+      if (targetFolderId !== prevNav.currentFolderId) {
+        const fromId = prevNav.currentFolderId;
         setCurrentFolderId(targetFolderId);
         applyFolderTransitionRef.current(targetFolderId, fromId);
+      }
+      if (scopeChanged) {
+        setRenderLimit(INITIAL_RENDER_BATCH);
+        void fetchScopeRef.current({
+          view: nextView,
+          folderId: targetFolderId,
+          tagId: nextTag,
+          query: qParam,
+          sort: prevNav.sort,
+          sortOrder: prevNav.sortOrder,
+        });
       }
     };
 
@@ -639,7 +993,7 @@ export function DriveApp({
   const doUngroupVariant = (variant: DriveFile, newTitle: string) =>
     startTransition(async () => {
       const currentTags = variant.tags
-        .map((tid) => tags.find((t) => t.id === tid)?.name)
+        .map((tid) => tagMap.get(tid)?.name)
         .filter(Boolean)
         .join(", ");
       optimizeFiles({ type: "meta", id: variant.id, title: newTitle, kind: variant.kind });
@@ -725,62 +1079,22 @@ export function DriveApp({
       .catch(() => {});
   }, []);
 
-  /* ---- counts ---- */
-  const counts: Counts = useMemo(() => {
-    const now = Date.now();
-    const c: Counts = {
-      all: 0,
-      recent: 0,
-      starred: 0,
-      trash: 0,
-      tags: {},
-    };
-    tags.forEach((tg) => {
-      c.tags[tg.id] = 0;
-    });
-    files.forEach((f) => {
-      if (f.trashed) {
-        c.trash++;
-        return;
-      }
-      c.all++;
-      if ((now - f.modified) / 86400000 < 14) c.recent++;
-      if (f.starred) c.starred++;
-      f.tags.forEach((tagId) => {
-        if (c.tags[tagId] !== undefined) c.tags[tagId]++;
-      });
-    });
-    return c;
-  }, [files, tags]);
+  /* ---- counts (pre-aggregated server-side across the whole space) ---- */
+  const counts: Counts = shellState.counts;
 
-  /* ---- storage meter (composition by tag) ---- */
+  /* ---- storage meter (composition by tag, pre-aggregated server-side) ---- */
   const storage: Storage = useMemo(() => {
-    const live = files.filter((f) => !f.trashed);
-    const used = live.reduce((s, f) => s + (f.size || 0), 0);
-
-    // Size used per tag. A file with multiple tags contributes its full
-    // size to each tag it belongs to (segments may sum to > 100%, same
-    // tradeoff any multi-tag breakdown has).
-    const byTag: Record<number, number> = {};
-    tags.forEach((tg) => (byTag[tg.id] = 0));
-    let untaggedSize = 0;
-    live.forEach((f) => {
-      if (f.tags.length === 0) {
-        untaggedSize += f.size || 0;
-        return;
-      }
-      f.tags.forEach((tagId) => {
-        byTag[tagId] = (byTag[tagId] || 0) + (f.size || 0);
-      });
-    });
+    const used = shellState.storage.totalBytes;
+    const byTag = shellState.storage.tagBytes;
+    const untaggedSize = shellState.storage.untaggedBytes;
 
     const num = fmtSize(used).split(" ");
     const sortedTags = [...tags].sort((a, b) => (byTag[b.id] || 0) - (byTag[a.id] || 0));
     const tagSegments = sortedTags.map((tg) => ({
       label: tg.name,
       color: TAG_COLORS[tg.color] || "#888",
-      pct: used > 0 ? (byTag[tg.id] / used) * 100 : 0,
-      sizeLabel: fmtSize(byTag[tg.id]),
+      pct: used > 0 ? ((byTag[tg.id] || 0) / used) * 100 : 0,
+      sizeLabel: fmtSize(byTag[tg.id] || 0),
     }));
     const untaggedSegment = {
       label: "Untagged",
@@ -798,9 +1112,9 @@ export function DriveApp({
         .filter((s) => s.pct > 0)
         .map((s) => ({ label: s.label, color: s.color })),
     };
-  }, [files, tags]);
+  }, [shellState.storage, tags]);
 
-  /* ---- filtered + sorted item list ---- */
+  /* ---- filtered + sorted item list (within currently loaded view slice) ---- */
   const items = useMemo(() => {
     let list = files.filter((f) => !f.trashed);
     const q = query.trim().toLowerCase();
@@ -808,11 +1122,13 @@ export function DriveApp({
     if (view === "trash") {
       if (currentFolderId !== null) {
         list = files.filter((f) => f.trashed && f.folderId === currentFolderId);
-      } else {
+      } else if (!q) {
         const trashedFolderIds = new Set(folders.filter((fd) => fd.trashed).map((fd) => fd.id));
         list = files.filter(
           (f) => f.trashed && (!f.folderId || !trashedFolderIds.has(f.folderId))
         );
+      } else {
+        list = files.filter((f) => f.trashed);
       }
     } else if (view === "starred") list = list.filter((f) => f.starred);
     else if (view === "recent")
@@ -826,9 +1142,13 @@ export function DriveApp({
 
     if (q) list = list.filter((f) => f.name.toLowerCase().includes(q));
 
+    // Skip pre-sort when collapseVersions will immediately sort the collapsed output.
+    const willCollapseSort = groupVersions && !q && view !== "trash" && groupBy === "none" && view !== "recent";
+    if (willCollapseSort) return list;
+
     const fn = SORTS[sort].fn;
     return [...list].sort((a, b) => fn(a, b, sortOrder));
-  }, [files, folders, view, activeTag, query, sort, sortOrder, currentFolderId]);
+  }, [files, folders, view, activeTag, query, sort, sortOrder, currentFolderId, groupVersions, groupBy]);
 
   /* ---- folders at the current level ---- */
   const currentFolders = useMemo(() => {
@@ -838,55 +1158,18 @@ export function DriveApp({
         return folders.filter((f) => f.trashed && f.parentId === currentFolderId);
       }
       return folders.filter(
-        (f) => f.trashed && (!f.parentId || !folders.find((fd) => fd.id === f.parentId)?.trashed)
+        (f) => f.trashed && (!f.parentId || !folderMap.get(f.parentId)?.trashed)
       );
     }
     if (view !== "all") return [];
     return folders.filter((f) => f.parentId === currentFolderId && !f.trashed);
-  }, [folders, view, currentFolderId, query]);
+  }, [folders, folderMap, view, currentFolderId, query]);
 
-  /* ---- recursive content counts per folder (total items + sub-folders) ----
-     Memoized bottom-up over the (acyclic) folder tree so every folder card/details
-     view can show "N folders · M items" without re-walking each time. */
-  const folderStats = useMemo(() => {
-    const childrenMap = new Map<number, number[]>();
-    for (const f of folders) {
-      if (f.parentId != null) {
-        const arr = childrenMap.get(f.parentId);
-        if (arr) arr.push(f.id);
-        else childrenMap.set(f.parentId, [f.id]);
-      }
-    }
-    const directItems = new Map<number, number>();
-    for (const f of files) {
-      if (f.trashed || f.folderId == null) continue;
-      directItems.set(f.folderId, (directItems.get(f.folderId) ?? 0) + 1);
-    }
-    const memo = new Map<number, FolderStat>();
-    const compute = (id: number): FolderStat => {
-      const cached = memo.get(id);
-      if (cached) return cached;
-      const kids = childrenMap.get(id) ?? [];
-      const directItemCount = directItems.get(id) ?? 0;
-      const res: FolderStat = {
-        items: directItemCount,
-        subfolders: kids.length,
-        directItems: directItemCount,
-        directSubfolders: kids.length,
-      };
-      memo.set(id, res); // set before recursing → safe even if the tree ever cycles
-      for (const k of kids) {
-        const s = compute(k);
-        res.items += s.items;
-        res.subfolders += s.subfolders;
-      }
-      return res;
-    };
-    for (const f of folders) compute(f.id);
-    return memo;
-  }, [folders, files]);
-  const statOf = (id: number): FolderStat =>
-    folderStats.get(id) ?? { items: 0, subfolders: 0, directItems: 0, directSubfolders: 0 };
+  const statOf = useCallback(
+    (id: number): FolderStat =>
+      shellState.folderStats[id] ?? { items: 0, subfolders: 0, directItems: 0, directSubfolders: 0 },
+    [shellState.folderStats]
+  );
 
   /* ---- breadcrumbs path ---- */
   const breadcrumbs = useMemo(() => {
@@ -895,7 +1178,7 @@ export function DriveApp({
       let currId = currentFolderId;
       const path = [];
       while (currId !== null) {
-        const folder = folders.find((f) => f.id === currId);
+        const folder = folderMap.get(currId);
         if (!folder) break;
         path.unshift({ id: folder.id, name: folder.name });
         currId = folder.parentId;
@@ -907,13 +1190,13 @@ export function DriveApp({
     let currId = currentFolderId;
     const path = [];
     while (currId !== null) {
-      const folder = folders.find((f) => f.id === currId);
+      const folder = folderMap.get(currId);
       if (!folder) break;
       path.unshift({ id: folder.id, name: folder.name });
       currId = folder.parentId;
     }
     return [...crumbs, ...path];
-  }, [view, currentFolderId, folders]);
+  }, [view, currentFolderId, folderMap]);
 
   /* ---- section grouping (explicit "Group by", or the Recent view's date default) ---- */
   const grouped = useMemo(() => {
@@ -924,13 +1207,27 @@ export function DriveApp({
 
   /* ---- navigation ---- */
   const go = (v: string) => {
-    setView(v as View);
+    const nextView = v as View;
+    setView(nextView);
     setActiveTag(null);
     resetSearch();
     setNavOpen(false);
     setCurrentFolderId(null);
     setFolderHistory([]);
     clearSelection();
+    setRenderLimit(INITIAL_RENDER_BATCH);
+    syncUrl({ view: nextView, folderId: null, tagId: null, query: "", previewId: null }, "push");
+    const nextLayoutKey = nextView;
+    const nextSort = prefs.folderSorts?.[nextLayoutKey]?.sort || (nextView === "recent" ? "modified" : prefs.sort);
+    const nextOrder = prefs.folderSorts?.[nextLayoutKey]?.sortOrder || (nextView === "recent" ? "desc" : prefs.sortOrder);
+    void fetchScope({
+      view: nextView,
+      folderId: null,
+      tagId: null,
+      query: "",
+      sort: nextSort,
+      sortOrder: nextOrder,
+    });
   };
   const goTag = (id: number) => {
     setView("tag");
@@ -940,6 +1237,18 @@ export function DriveApp({
     setCurrentFolderId(null);
     setFolderHistory([]);
     clearSelection();
+    setRenderLimit(INITIAL_RENDER_BATCH);
+    syncUrl({ view: "tag", folderId: null, tagId: id, query: "", previewId: null }, "push");
+    const nextSort = prefs.folderSorts?.["tag"]?.sort || prefs.sort;
+    const nextOrder = prefs.folderSorts?.["tag"]?.sortOrder || prefs.sortOrder;
+    void fetchScope({
+      view: "tag",
+      folderId: null,
+      tagId: id,
+      query: "",
+      sort: nextSort,
+      sortOrder: nextOrder,
+    });
   };
 
   const title =
@@ -951,19 +1260,27 @@ export function DriveApp({
           ? "Favorites"
           : view === "trash"
             ? "Trash"
-            : tags.find((x) => x.id === activeTag)?.name || "Tags";
+            : tagMap.get(activeTag ?? -1)?.name || "Tags";
 
   // "N versions" click → show all versions in the family (via search) and disable grouping.
   const pickFamily = (family: string) => {
     setSearchInputValue(family);
     setQuery(family);
+    setRenderLimit(INITIAL_RENDER_BATCH);
+    syncUrl({ view, folderId: currentFolderId, tagId: activeTag, query: family, previewId }, "replace");
+    void fetchScope({
+      view,
+      folderId: currentFolderId,
+      tagId: activeTag,
+      query: family,
+      sort,
+      sortOrder,
+    });
   };
   const openPreview = (item: DriveFile, pushHistory = true) => {
     setPreviewId(item.id);
-    if (pushHistory && typeof window !== "undefined") {
-      const url = new URL(window.location.href);
-      url.searchParams.set("preview", String(item.id));
-      window.history.pushState({ type: "preview", previewId: item.id }, "", url.toString());
+    if (pushHistory) {
+      syncUrl({ view, folderId: currentFolderId, tagId: activeTag, query, previewId: item.id }, "push");
     }
   };
 
@@ -1135,12 +1452,18 @@ export function DriveApp({
      every selection click / arrow keypress (which only changes `selected`) would re-sort
      the entire list and rebuild the key index, the main source of interaction lag. */
   const collapsedItems = useMemo(() => collapseVersions(items), [collapseVersions, items]);
+  const collapsedMap = useMemo(
+    () => new Map<number, DriveFile>(collapsedItems.list.map((f) => [f.id, f])),
+    [collapsedItems.list]
+  );
   const previewItem = useMemo(() => {
     if (previewId == null) return null;
-    const collapsedMatch = collapsedItems.list.find((f) => f.id === previewId);
-    if (collapsedMatch) return collapsedMatch;
-    return files.find((f) => f.id === previewId) ?? null;
-  }, [previewId, collapsedItems.list, files]);
+    return (
+      collapsedMap.get(previewId) ??
+      fileMap.get(previewId) ??
+      (initialPreviewItem?.id === previewId ? initialPreviewItem : null)
+    );
+  }, [previewId, collapsedMap, fileMap, initialPreviewItem]);
 
   const groupedCollapsed = useMemo(
     () => {
@@ -1182,6 +1505,29 @@ export function DriveApp({
       return !(ft.id === "image" || ft.id === "video");
     });
   }, [collapsedItems.list, layout]);
+
+  // Progressive windowing: slice rendered DOM cards to `renderLimit` so opening a large
+  // folder (e.g. 400+ items) mounts only the first 60 cards in <10ms and grows smoothly on scroll.
+  const totalDisplayCount =
+    layout === "xl" ? nonMediaFiles.length + navList.length : collapsedItems.list.length;
+
+  const renderedGroups = useMemo(() => {
+    if (!groupedCollapsed) return null;
+    let remaining = Math.max(0, renderLimit - nonMediaFiles.length);
+    const out: typeof groupedCollapsed = [];
+    for (const g of groupedCollapsed) {
+      if (remaining <= 0) break;
+      if (g.list.length <= remaining) {
+        out.push(g);
+        remaining -= g.list.length;
+      } else {
+        out.push({ ...g, list: g.list.slice(0, remaining) });
+        remaining = 0;
+      }
+    }
+    return out;
+  }, [groupedCollapsed, renderLimit, nonMediaFiles.length]);
+
   const navIndex = previewId == null ? -1 : navList.findIndex((f) => f.id === previewId);
   const hasPrevFile = navIndex > 0;
   const hasNextFile = navIndex >= 0 && navIndex < navList.length - 1;
@@ -1219,6 +1565,7 @@ export function DriveApp({
     }
     return [...foldersKeys, ...navList.map((i) => ik(i.id))];
   }, [currentFolders, navList, nonMediaFiles, layout]);
+  const visibleKeySet = useMemo(() => new Set(visibleKeys), [visibleKeys]);
 
   // Shared selection wiring (files + folders, every layout + grouped sections).
   const toggleKey = (key: SelKey) =>
@@ -1276,22 +1623,43 @@ export function DriveApp({
      Every folder change goes through goToFolder so Backspace can step back through the
      visited path; Alt+Up jumps to the parent of the current folder. */
   const goToFolder = (id: number | null, pushHistory = true) => {
-    if (id === currentFolderId) return;
+    if (id === currentFolderId && view === "all" && !query) return;
     const fromId = currentFolderId;
     setFolderHistory((h) => [...h, currentFolderId]);
     setCurrentFolderId(id);
+    setRenderLimit(INITIAL_RENDER_BATCH);
     applyFolderTransition(id, fromId);
-    if (pushHistory && typeof window !== "undefined") {
-      const url = new URL(window.location.href);
-      if (id != null) url.searchParams.set("folder", String(id));
-      else url.searchParams.delete("folder");
-      window.history.pushState({ type: "folder", folderId: id }, "", url.toString());
+    if (pushHistory) {
+      syncUrl({ view, folderId: id, tagId: activeTag, query, previewId }, "push");
     }
+    void fetchScope({
+      view,
+      folderId: id,
+      tagId: activeTag,
+      query,
+      sort: prefs.folderSorts?.[view === "all" ? (id?.toString() || "root") : view]?.sort || prefs.sort,
+      sortOrder: prefs.folderSorts?.[view === "all" ? (id?.toString() || "root") : view]?.sortOrder || prefs.sortOrder,
+    });
   };
   const jumpToFolder = (folderId: number | null) => {
     resetSearch();
     setView("all");
-    goToFolder(folderId);
+    setActiveTag(null);
+    const fromId = currentFolderId;
+    setFolderHistory((h) => [...h, currentFolderId]);
+    setCurrentFolderId(folderId);
+    setRenderLimit(INITIAL_RENDER_BATCH);
+    applyFolderTransition(folderId, fromId);
+    syncUrl({ view: "all", folderId, tagId: null, query: "", previewId }, "push");
+    const targetLayoutKey = folderId?.toString() || "root";
+    void fetchScope({
+      view: "all",
+      folderId,
+      tagId: null,
+      query: "",
+      sort: prefs.folderSorts?.[targetLayoutKey]?.sort || prefs.sort,
+      sortOrder: prefs.folderSorts?.[targetLayoutKey]?.sortOrder || prefs.sortOrder,
+    });
   };
   const goBackFolder = () => {
     if (folderHistory.length > 0) {
@@ -1299,13 +1667,18 @@ export function DriveApp({
       const fromId = currentFolderId;
       setFolderHistory((h) => h.slice(0, -1));
       setCurrentFolderId(prev);
+      setRenderLimit(INITIAL_RENDER_BATCH);
       applyFolderTransition(prev, fromId);
-      if (typeof window !== "undefined") {
-        const url = new URL(window.location.href);
-        if (prev != null) url.searchParams.set("folder", String(prev));
-        else url.searchParams.delete("folder");
-        window.history.pushState({ type: "folder", folderId: prev }, "", url.toString());
-      }
+      syncUrl({ view, folderId: prev, tagId: activeTag, query, previewId }, "push");
+      const targetLayoutKey = view === "all" ? (prev?.toString() || "root") : view;
+      void fetchScope({
+        view,
+        folderId: prev,
+        tagId: activeTag,
+        query,
+        sort: prefs.folderSorts?.[targetLayoutKey]?.sort || (view === "recent" ? "modified" : prefs.sort),
+        sortOrder: prefs.folderSorts?.[targetLayoutKey]?.sortOrder || (view === "recent" ? "desc" : prefs.sortOrder),
+      });
       return;
     }
     // If no history exists (e.g. user refreshed or landed directly on this folder),
@@ -1316,16 +1689,27 @@ export function DriveApp({
   };
   const goToParentFolder = () => {
     if (currentFolderId == null) return;
-    const f = foldersRef.current.find((x) => x.id === currentFolderId);
+    const f = folderMap.get(currentFolderId);
     goToFolder(f ? f.parentId : null);
   };
 
   // Active roving tab stop: focused item, or first selected item, or first visible item
   const activeRovingKey = useMemo(() => {
-    if (focusedKey && visibleKeys.includes(focusedKey)) return focusedKey;
-    if (selected.length > 0 && visibleKeys.includes(selected[0])) return selected[0];
+    if (focusedKey && visibleKeySet.has(focusedKey)) return focusedKey;
+    if (selected.length > 0 && visibleKeySet.has(selected[0])) return selected[0];
     return visibleKeys[0] ?? null;
-  }, [focusedKey, selected, visibleKeys]);
+  }, [focusedKey, selected, visibleKeySet, visibleKeys]);
+
+  // Expand render window if pending focus restoration / focused key targets an off-batch index.
+  useEffect(() => {
+    const keyToCheck = pendingRestoreKeyRef.current || focusedKey;
+    if (!keyToCheck) return;
+    const visIdx = visibleKeys.indexOf(keyToCheck);
+    const itemIdx = visIdx - currentFolders.length;
+    if (itemIdx >= renderLimit) {
+      setRenderLimit(itemIdx + 30);
+    }
+  }, [focusedKey, visibleKeys, currentFolders.length, renderLimit]);
 
   // Auto-scroll and DOM-focus restoration when returning to a folder or ancestor
   useEffect(() => {
@@ -1351,31 +1735,111 @@ export function DriveApp({
       pendingRestoreKeyRef.current = null;
     }, 50);
     return () => clearTimeout(timer);
-  }, [currentFolderId, visibleKeys]);
+  }, [currentFolderId, visibleKeys, renderLimit]);
+
+  // Progressive scroll expansion + automatic next-page loading when approaching bottom.
+  const loadMoreSentinelRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const sentinel = loadMoreSentinelRef.current;
+    const root = contentRef.current;
+    if (!sentinel || !root) return;
+    const needsExpand = renderLimit < totalDisplayCount || scopeState.hasMore;
+    if (!needsExpand) return;
+
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((e) => e.isIntersecting)) return;
+        if (renderLimit < totalDisplayCount) {
+          setRenderLimit((n) => Math.min(totalDisplayCount, n + INITIAL_RENDER_BATCH));
+        } else if (scopeState.hasMore) {
+          void loadMoreServerItems();
+        }
+      },
+      { root, rootMargin: "0px 0px 900px 0px" }
+    );
+    obs.observe(sentinel);
+    return () => obs.disconnect();
+  }, [renderLimit, totalDisplayCount, scopeState.hasMore, loadMoreServerItems]);
 
   // Folder-cell wiring — folders share the file selection model.
   const onFolderOpen = (id: number) => {
     if (clickThroughNow()) return;
     goToFolder(id);
   };
+  const onFolderMenuOpen = (f: Folder, anchor: HTMLElement) => setFolderMenu({ anchor, folder: f });
+  const onFolderSelect = (f: Folder, e: React.MouseEvent | React.KeyboardEvent) => selectKey(fk(f.id), e);
+  const onFolderDetail = (f: Folder) => {
+    if (clickThroughNow()) return;
+    setFolderDetail(f);
+  };
+  const onFolderToggle = (f: Folder) => {
+    toggleKey(fk(f.id));
+    setSelectAnchor(fk(f.id));
+    setFocusedKey(fk(f.id));
+    lastFocusedKeyRef.current = fk(f.id);
+    lastFolderFocusRef.current.set(currentFolderId, fk(f.id));
+  };
+
+  // Stable cell callback wrappers backed by latest refs so React.memo (`areItemPropsEqual` /
+  // `areFolderPropsEqual`) never serves stale closures (e.g. Shift+click range selection).
+  const cellHandlersRef = useRef({
+    doStar,
+    onMenuItem,
+    onOpenItem,
+    onItemSelect,
+    onDetailItem,
+    onItemToggle,
+    pickFamily,
+    onFolderOpen,
+    onFolderMenuOpen,
+    onFolderSelect,
+    onFolderDetail,
+    onFolderToggle,
+  });
+  cellHandlersRef.current = {
+    doStar,
+    onMenuItem,
+    onOpenItem,
+    onItemSelect,
+    onDetailItem,
+    onItemToggle,
+    pickFamily,
+    onFolderOpen,
+    onFolderMenuOpen,
+    onFolderSelect,
+    onFolderDetail,
+    onFolderToggle,
+  };
+  const uiHandlersRef = useRef({ go, goTag, exitPrivate, jumpToFolder, updatePrefs });
+  uiHandlersRef.current = { go, goTag, exitPrivate, jumpToFolder, updatePrefs };
+  const stableGo = useCallback((v: string) => uiHandlersRef.current.go(v), []);
+  const stableGoTag = useCallback((id: number) => uiHandlersRef.current.goTag(id), []);
+  const stableOpenManageTags = useCallback(() => setManageTags(true), []);
+  const stableExitPrivate = useCallback(() => uiHandlersRef.current.exitPrivate(), []);
+  const stableJumpToFolder = useCallback((id: number | null) => uiHandlersRef.current.jumpToFolder(id), []);
+  const stableCloseDetailsPane = useCallback(() => uiHandlersRef.current.updatePrefs({ detailsPane: false }), []);
+  const stableOnStar = useCallback((it: DriveFile) => cellHandlersRef.current.doStar(it), []);
+  const stableOnMenu = useCallback((it: DriveFile, anchor: HTMLElement) => cellHandlersRef.current.onMenuItem(it, anchor), []);
+  const stableOnOpen = useCallback((it: DriveFile) => cellHandlersRef.current.onOpenItem(it), []);
+  const stableOnSelect = useCallback((it: DriveFile, e: React.MouseEvent | React.KeyboardEvent) => cellHandlersRef.current.onItemSelect(it, e), []);
+  const stableOnDetail = useCallback((it: DriveFile) => cellHandlersRef.current.onDetailItem(it), []);
+  const stableOnToggle = useCallback((it: DriveFile) => cellHandlersRef.current.onItemToggle(it), []);
+  const stableOnPickFamily = useCallback((fam: string) => cellHandlersRef.current.pickFamily(fam), []);
+  const stableFolderOpen = useCallback((id: number) => cellHandlersRef.current.onFolderOpen(id), []);
+  const stableFolderMenu = useCallback((f: Folder, anchor: HTMLElement) => cellHandlersRef.current.onFolderMenuOpen(f, anchor), []);
+  const stableFolderSelect = useCallback((f: Folder, e: React.MouseEvent | React.KeyboardEvent) => cellHandlersRef.current.onFolderSelect(f, e), []);
+  const stableFolderDetail = useCallback((f: Folder) => cellHandlersRef.current.onFolderDetail(f), []);
+  const stableFolderToggle = useCallback((f: Folder) => cellHandlersRef.current.onFolderToggle(f), []);
+
   const folderCell = (folder: Folder) => {
     const s = statOf(folder.id);
     return {
       folder,
-      onOpen: onFolderOpen,
-      onMenu: (f: Folder, anchor: HTMLElement) => setFolderMenu({ anchor, folder: f }),
-      onSelect: (f: Folder, e: React.MouseEvent | React.KeyboardEvent) => selectKey(fk(f.id), e),
-      onDetail: (f: Folder) => {
-        if (clickThroughNow()) return;
-        setFolderDetail(f);
-      },
-      onSelectToggle: (f: Folder) => {
-        toggleKey(fk(f.id));
-        setSelectAnchor(fk(f.id));
-        setFocusedKey(fk(f.id));
-        lastFocusedKeyRef.current = fk(f.id);
-        lastFolderFocusRef.current.set(currentFolderId, fk(f.id));
-      },
+      onOpen: stableFolderOpen,
+      onMenu: stableFolderMenu,
+      onSelect: stableFolderSelect,
+      onDetail: stableFolderDetail,
+      onSelectToggle: stableFolderToggle,
       selected: selectedSet.has(fk(folder.id)),
       focused: activeRovingKey === fk(folder.id),
       itemCount: s.items,
@@ -1396,14 +1860,14 @@ export function DriveApp({
             item={item}
             tags={tags}
             tagMap={tagMap}
-            onStar={doStar}
-            onMenu={onMenuItem}
-            onOpen={onOpenItem}
-            onSelect={onItemSelect}
-            onDetail={onDetailItem}
+            onStar={stableOnStar}
+            onMenu={stableOnMenu}
+            onOpen={stableOnOpen}
+            onSelect={stableOnSelect}
+            onDetail={stableOnDetail}
             selected={selectedSet.has(ik(item.id))}
             focused={activeRovingKey === ik(item.id)}
-            onSelectToggle={onItemToggle}
+            onSelectToggle={stableOnToggle}
             showExtensions={prefs.showExtensions}
             showDetails={prefs.showDetailItems}
           />
@@ -1510,7 +1974,7 @@ export function DriveApp({
           goToFolder(fId);
         } else {
           const fileId = keyId(selKey);
-          const f = files.find((x) => x.id === fileId);
+          const f = fileMap.get(fileId);
           if (f) {
             setInitialShowDetails(false);
             setInitialEditing(false);
@@ -1531,7 +1995,7 @@ export function DriveApp({
         goToFolder(fId);
       } else {
         const fileId = keyId(selKey);
-        const f = files.find((x) => x.id === fileId);
+        const f = fileMap.get(fileId);
         if (f) setPreviewId(f.id);
       }
       return;
@@ -1543,11 +2007,11 @@ export function DriveApp({
       const selKey = selected[0];
       if (!isItemKey(selKey)) {
         const fId = keyId(selKey);
-        const fol = currentFolders.find((f) => f.id === fId);
+        const fol = folderMap.get(fId);
         if (fol) setShowRenameFolder(fol);
       } else {
         const fileId = keyId(selKey);
-        const f = files.find((x) => x.id === fileId);
+        const f = fileMap.get(fileId);
         if (f) {
           setInitialEditing(true);
           setInitialShowDetails(true);
@@ -1564,11 +2028,11 @@ export function DriveApp({
       const selKey = selected[0];
       if (!isItemKey(selKey)) {
         const fId = keyId(selKey);
-        const fol = currentFolders.find((f) => f.id === fId);
+        const fol = folderMap.get(fId);
         if (fol) setFolderDetail(fol);
       } else {
         const fileId = keyId(selKey);
-        const f = files.find((x) => x.id === fileId);
+        const f = fileMap.get(fileId);
         if (f) {
           setInitialEditing(false);
           setInitialShowDetails(true);
@@ -1641,10 +2105,10 @@ export function DriveApp({
       selectedItemIds.length > 0
     ) {
       e.preventDefault();
-      const allStarred = selectedItemIds.every((id) => files.find((x) => x.id === id)?.starred);
+      const nextStarred = !selectedAllStarred;
       startTransition(async () => {
-        optimizeFiles({ type: "star", ids: selectedItemIds, starred: !allStarred });
-        await bulkToggleFavorite(selectedItemIds, !allStarred);
+        optimizeFiles({ type: "star", ids: selectedItemIds, starred: nextStarred });
+        await bulkToggleFavorite(selectedItemIds, nextStarred);
       });
       return;
     }
@@ -1773,10 +2237,10 @@ export function DriveApp({
 
       const getName = (k: SelKey) => {
         if (isItemKey(k)) {
-          const it = files.find((x) => x.id === keyId(k));
+          const it = fileMap.get(keyId(k));
           return (it?.name || it?.family || "").toLowerCase();
         } else {
-          const fol = currentFolders.find((x) => x.id === keyId(k));
+          const fol = folderMap.get(keyId(k));
           return (fol?.name || "").toLowerCase();
         }
       };
@@ -1809,6 +2273,13 @@ export function DriveApp({
         if (el) {
           el.focus({ preventScroll: true });
           el.scrollIntoView({ block: "nearest", inline: "nearest" });
+        } else {
+          pendingRestoreKeyRef.current = targetKey;
+          const visIdx = visibleKeys.indexOf(targetKey);
+          const itemIdx = visIdx - currentFolders.length;
+          if (itemIdx >= renderLimit) {
+            setRenderLimit(itemIdx + 30);
+          }
         }
       }
       return;
@@ -1836,6 +2307,15 @@ export function DriveApp({
       setSelected([skey]);
       setSelectAnchor(skey);
       return;
+    }
+
+    // Pre-expand progressive render window when arrowing near the bottom of mounted nodes.
+    if (
+      (e.key === "ArrowDown" || e.key === "ArrowRight") &&
+      idx >= nodes.length - 15 &&
+      renderLimit < totalDisplayCount
+    ) {
+      setRenderLimit((n) => Math.min(totalDisplayCount, n + INITIAL_RENDER_BATCH));
     }
 
     // Resolve target node: O(1) for lists/horizontal, O(cols) for grid rows (no layout thrashing)
@@ -1897,7 +2377,22 @@ export function DriveApp({
         }
       }
     }
-    if (!target) return;
+    if (!target) {
+      if ((e.key === "ArrowDown" || e.key === "ArrowRight") && renderLimit < totalDisplayCount) {
+        const nextVisIdx = visibleKeys.indexOf(keyOf(nodes[idx])) + 1;
+        const nextKey = visibleKeys[nextVisIdx];
+        if (nextKey) {
+          pendingRestoreKeyRef.current = nextKey;
+          setFocusedKey(nextKey);
+          lastFocusedKeyRef.current = nextKey;
+          lastFolderFocusRef.current.set(currentFolderId, nextKey);
+          setSelected([nextKey]);
+          setSelectAnchor(nextKey);
+          setRenderLimit((n) => Math.min(totalDisplayCount, n + INITIAL_RENDER_BATCH));
+        }
+      }
+      return;
+    }
     target.focus();
     const tkey = keyOf(target);
     setFocusedKey(tkey);
@@ -1928,7 +2423,7 @@ export function DriveApp({
   // Toolbar download: open the bot deep link for every selected item in a new tab.
   const downloadSelected = () => {
     selectedItemIds.forEach((id) => {
-      const f = files.find((x) => x.id === id);
+      const f = fileMap.get(id);
       const url = f ? deepLink(f.slug) : null;
       if (url) window.open(url, "_blank");
     });
@@ -1940,52 +2435,66 @@ export function DriveApp({
     const key = selected[0];
     if (!key) return;
     if (isItemKey(key)) {
-      const f = files.find((x) => x.id === keyId(key));
+      const f = fileMap.get(keyId(key));
       if (!f) return;
       setInitialEditing(false);
       setInitialShowDetails(true);
       setDetailsOnly(true);
       openPreview(f);
     } else {
-      const folder = folders.find((x) => x.id === keyId(key));
+      const folder = folderMap.get(keyId(key));
       if (folder) setFolderDetail(folder);
     }
   };
 
-  function renderItems(collapsed: Collapsed, includeFolders = true) {
-    const { list: shown, counts } = collapsed;
+  function renderItems(collapsed: Collapsed, includeFolders = true, maxItems?: number) {
+    const { list, counts } = collapsed;
     const isXl = layout === "xl";
-    const mediaFiles = isXl ? shown.filter(item => {
-      const ft = fileTypeFor(item);
-      return ft.id === "video" || ft.id === "image";
-    }) : shown;
-    const sectionNonMedia = isXl ? shown.filter(item => {
-      const ft = fileTypeFor(item);
-      return !(ft.id === "video" || ft.id === "image");
-    }) : [];
+    const sectionNonMedia = isXl
+      ? list.filter((item) => {
+          const ft = fileTypeFor(item);
+          return !(ft.id === "video" || ft.id === "image");
+        })
+      : [];
+    const limitedNonMedia =
+      maxItems !== undefined ? sectionNonMedia.slice(0, maxItems) : sectionNonMedia;
+    const shown = maxItems !== undefined ? list.slice(0, maxItems) : list;
+    const rawMediaFiles = isXl
+      ? list.filter((item) => {
+          const ft = fileTypeFor(item);
+          return ft.id === "video" || ft.id === "image";
+        })
+      : shown;
+    const mediaLimit =
+      isXl && maxItems !== undefined
+        ? Math.max(0, maxItems - limitedNonMedia.length)
+        : undefined;
+    const mediaFiles =
+      mediaLimit !== undefined ? rawMediaFiles.slice(0, mediaLimit) : rawMediaFiles;
 
     // Shared props for every file-cell component (grid card, tile, content row, list item).
     const cell = (item: DriveFile) => ({
       item,
       tags,
       tagMap,
-      onStar: doStar,
-      onMenu: onMenuItem,
-      onOpen: onOpenItem,
-      onSelect: onItemSelect,
-      onDetail: onDetailItem,
+      onStar: stableOnStar,
+      onMenu: stableOnMenu,
+      onOpen: stableOnOpen,
+      onSelect: stableOnSelect,
+      onDetail: stableOnDetail,
       versionCount: counts.get(item.familyKey),
-      onPickFamily: pickFamily,
+      onPickFamily: stableOnPickFamily,
       selected: selectedSet.has(ik(item.id)),
       focused: activeRovingKey === ik(item.id),
-      onSelectToggle: onItemToggle,
+      onSelectToggle: stableOnToggle,
       showExtensions: prefs.showExtensions,
       showDetails: prefs.showDetailItems,
     });
 
     // Folders render as compact cards above the items in every layout except Details,
     // where they become table rows interleaved with the file rows.
-    const folderBlock = includeFolders && layout !== "details" ? renderFoldersGrid(sectionNonMedia) : null;
+    const folderBlock =
+      includeFolders && layout !== "details" ? renderFoldersGrid(limitedNonMedia) : null;
 
     if (layout === "details") {
       const sortHead = (key: string, label: string, cls?: string, defOrder: "asc" | "desc" = "asc") => (
@@ -2088,9 +2597,9 @@ export function DriveApp({
   // A single selected entry (file OR folder) drives the persistent details pane.
   const singleKey = selected.length === 1 ? selected[0] : null;
   const detailsSelected =
-    singleKey && isItemKey(singleKey) ? files.find((f) => f.id === keyId(singleKey)) ?? null : null;
+    singleKey && isItemKey(singleKey) ? fileMap.get(keyId(singleKey)) ?? null : null;
   const detailsFolder =
-    singleKey && !isItemKey(singleKey) ? folders.find((f) => f.id === keyId(singleKey)) ?? null : null;
+    singleKey && !isItemKey(singleKey) ? folderMap.get(keyId(singleKey)) ?? null : null;
 
   const appClass = [
     "app",
@@ -2115,11 +2624,11 @@ export function DriveApp({
         counts={counts}
         tags={tags}
         storage={storage}
-        onNav={go}
-        onTag={goTag}
-        onManageTags={() => setManageTags(true)}
+        onNav={stableGo}
+        onTag={stableGoTag}
+        onManageTags={stableOpenManageTags}
         privateSpace={isPrivate}
-        onBrandClick={isPrivate ? exitPrivate : undefined}
+        onBrandClick={isPrivate ? stableExitPrivate : undefined}
         storageOpen={storageOpen}
         onStorageOpenChange={setStorageOpen}
       />
@@ -2227,12 +2736,12 @@ export function DriveApp({
             ) : (
               <>
                 <span className="crumb current" title={title}>{title}</span>
-                <span className="crumb-count">{items.length} item</span>
+                <span className="crumb-count">{scopeState.hasMore ? scopeState.totalCount : items.length} item</span>
               </>
             )}
             {view === "all" && !query && (
               <span className="crumb-count" style={{ marginLeft: 8 }}>
-                {currentFolders.length} folder, {items.length} item
+                {currentFolders.length} folder, {scopeState.hasMore ? scopeState.totalCount : items.length} item
               </span>
             )}
           </div>
@@ -2334,7 +2843,7 @@ export function DriveApp({
               className="chip lg"
               style={{
                 ["--c" as string]:
-                  TAG_COLORS[tags.find((x) => x.id === activeTag)?.color || ""] || "#888",
+                  TAG_COLORS[tagMap.get(activeTag ?? -1)?.color || ""] || "#888",
               }}
             >
               <i></i>
@@ -2413,7 +2922,15 @@ export function DriveApp({
           <div className="spacer"></div>
         </div>
 
-        <div className="content scroll" ref={contentRef} onClick={onContentClick}>
+        <div
+          className={
+            "content scroll" +
+            (showScopeLoader && scopeState.scopeKey !== activeScopeKey ? " is-loading-scope" : "")
+          }
+          ref={contentRef}
+          onClick={onContentClick}
+        >
+          {showScopeLoader && <div className="scope-loading-bar" aria-hidden />}
           {view === "trash" && currentFolderId !== null && (
             <div
               className="trash-banner"
@@ -2447,23 +2964,41 @@ export function DriveApp({
               </button>
             </div>
           )}
-          {items.length === 0 && currentFolders.length === 0 ? (
+          {!loadingScope && items.length === 0 && currentFolders.length === 0 ? (
             <EmptyState view={view} query={query} />
-          ) : groupedCollapsed ? (
+          ) : renderedGroups ? (
             <>
               {/* folders once, above the grouped sections (each section is files only) */}
-              {renderFoldersGrid(nonMediaFiles)}
-              {groupedCollapsed.map((g) => (
+              {renderFoldersGrid(nonMediaFiles.slice(0, renderLimit))}
+              {renderedGroups.map((g, idx) => (
                 <div key={g.label}>
                   <div className="section-h">
-                    {g.label} <span className="section-count">{g.list.length}</span>
+                    {g.label}{" "}
+                    <span className="section-count">
+                      {groupedCollapsed?.[idx]?.list.length ?? g.list.length}
+                    </span>
                   </div>
                   {renderItems(g, false)}
                 </div>
               ))}
             </>
           ) : (
-            renderItems(collapsedItems)
+            renderItems(collapsedItems, true, renderLimit)
+          )}
+          <div ref={loadMoreSentinelRef} style={{ height: 1 }} aria-hidden />
+          {scopeState.hasMore && (
+            <div className="load-more-row">
+              <button
+                type="button"
+                className="btn subtle sm"
+                disabled={loadingMore}
+                onClick={() => void loadMoreServerItems()}
+              >
+                {loadingMore
+                  ? "Loading…"
+                  : `Load more (${files.length} / ${scopeState.totalCount})`}
+              </button>
+            </div>
           )}
         </div>
       </div>
@@ -2476,8 +3011,8 @@ export function DriveApp({
           tags={tags}
           folders={folders}
           showExtensions={prefs.showExtensions}
-          onClose={() => updatePrefs({ detailsPane: false })}
-          onJumpToFolder={jumpToFolder}
+          onClose={stableCloseDetailsPane}
+          onJumpToFolder={stableJumpToFolder}
         />
       )}
 
@@ -2970,16 +3505,16 @@ export function DriveApp({
               <button
                 className="action-btn"
                 onClick={() => {
-                  const allStarred = selectedItemIds.every((id) => files.find((f) => f.id === id)?.starred);
+                  const nextStarred = !selectedAllStarred;
                   startTransition(async () => {
-                    optimizeFiles({ type: "star", ids: selectedItemIds, starred: !allStarred });
-                    await bulkToggleFavorite(selectedItemIds, !allStarred);
+                    optimizeFiles({ type: "star", ids: selectedItemIds, starred: nextStarred });
+                    await bulkToggleFavorite(selectedItemIds, nextStarred);
                   });
                 }}
                 title={withShortcut("Toggle favorite", SHORTCUTS.star)}
                 aria-label="Toggle favorite"
               >
-                <Icon name="star" size={16} fill={selectedItemIds.every((id) => files.find((f) => f.id === id)?.starred)} />
+                <Icon name="star" size={16} fill={selectedAllStarred} />
               </button>
             )}
             {view !== "trash" && (

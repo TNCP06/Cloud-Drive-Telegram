@@ -19,9 +19,14 @@ type Subscriber = (channel: string, payload: string) => void;
 const CHANNELS = ["drive_changed", "upload_changed"] as const;
 
 const subscribers = new Set<Subscriber>();
+const seqs = { drive: 1, upload: 1 };
 let client: Client | null = null;
 let connecting = false;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function getEventSeqs(): { drive: number; upload: number } {
+  return { ...seqs };
+}
 
 function scheduleReconnect() {
   client = null;
@@ -43,6 +48,8 @@ async function ensureListener(): Promise<void> {
   c.on("notification", (msg) => {
     const channel = msg.channel ?? "";
     const payload = msg.payload ?? "";
+    if (channel === "upload_changed") seqs.upload += 1;
+    else if (channel === "drive_changed") seqs.drive += 1;
     for (const fn of subscribers) {
       try {
         fn(channel, payload);

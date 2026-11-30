@@ -1,7 +1,7 @@
 "use server";
 
 import { db } from "@/lib/db";
-import { revalidatePath, revalidateTag } from "next/cache";
+import { revalidatePath } from "next/cache";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 
@@ -180,8 +180,7 @@ async function indexBotDrop(
     }
 
     revalidatePath("/");
-    // The Bot-Drop just indexed a new item → bust the cached drive data so it appears at once.
-    revalidateTag("drive-main");
+    // The Bot-Drop just indexed a new item → trigger page revalidation so the new item appears at once.
   } catch (err) {
     console.error("[indexBotDrop] failed:", err);
   } finally {

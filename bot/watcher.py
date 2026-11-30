@@ -1036,6 +1036,10 @@ async def main():
             asyncio.create_task(tg_import.worker_loop(client, db))
             # Finishes purges the bot is not allowed to make (see purge_worker).
             asyncio.create_task(purge_worker(client, channel, db))
+            # Backfill any missing schema columns / performance indexes individually so one
+            # legacy uniqueness conflict never skips critical listing/join indexes.
+            from db_ops import ensure_performance_indexes
+            await ensure_performance_indexes(db)
             # Resume jobs left 'running' by a previous crash/kill: claim_next only
             # picks 'pending', and parts_done lets process() continue where it stopped.
             await db.execute(

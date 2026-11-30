@@ -490,42 +490,65 @@ const indonesianToEnglish: Record<string, string> = {
 const originalText = new WeakMap<Node, string>();
 const originalAttributes = new WeakMap<Element, Record<string, string>>();
 
-function translate(value: string, locale: Locale) {
+const enToIdMap = new Map<string, string>(Object.entries(translations));
+const idToEnMap = new Map<string, string>();
+for (const [en, id] of enToIdMap) {
+  if (!idToEnMap.has(id)) idToEnMap.set(id, en);
+}
+for (const [id, en] of Object.entries(indonesianToEnglish)) {
+  idToEnMap.set(id, en);
+}
+
+const SKIP_TRANSLATE_SELECTOR =
+  '[translate="no"], .fname, .litem-name, .dp-name, .viewer-name, .chip, .tag-row .name, .row .rname .t, .up-job-title, .up-job-path';
+
+function hasDigitOrDynamicHint(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 48 && c <= 57) return true;
+  }
+  return false;
+}
+
+function translate(value: string, locale: Locale): string {
   const trimmed = value.trim();
-  const exact = locale === "id"
-    ? translations[trimmed]
-    : indonesianToEnglish[trimmed] || Object.entries(translations).find(([, translated]) => translated === trimmed)?.[0];
+  if (!trimmed) return value;
+
+  const exact = locale === "id" ? enToIdMap.get(trimmed) : idToEnMap.get(trimmed);
   if (exact != null) return value.replace(trimmed, exact);
 
-  const dynamic = (source: string) => {
-    if (locale === "id") {
-      return source
-        .replace(/^Show (\d+) more$/, "Tampilkan $1 lagi")
-        .replace(/^Show more \((\d+)\)$/, "Tampilkan lebih banyak ($1)")
-        .replace(/^\+(\d+) more$/, "+$1 lagi")
-        .replace(/^(\d+) item(s?) found$/, "$1 item ditemukan")
-        .replace(/^(\d+) folder(s?), (\d+) item(s?)$/, "$1 folder, $3 item")
-        .replace(/^(\d+) part(s?)$/, "$1 bagian")
-        .replace(/^(\d+) version(s?)$/, "$1 versi")
-        .replace(/^(\d+) qualit(?:y|ies)$/, "$1 kualitas")
-        .replace(/^(\d+) day(s?) left$/, "tersisa $1 hari")
-        .replace(/^Permanently deleted in (\d+) days$/, "Dihapus permanen dalam $1 hari")
-        .replace(/^No files match "(.+)"\.$/, "Tidak ada file yang cocok dengan \"$1\".")
-        .replace(/^Resume \((\d+)\)$/, "Lanjutkan ($1)")
-        .replace(/^Process \((\d+)\)$/, "Proses ($1)")
-        .replace(/^Completed \((\d+)\)$/, "Selesai ($1)")
-        .replace(/^Ulangi (\d+) gagal$/, "Coba lagi $1 yang gagal")
-        .replace(/^(\d+) parts — the real storage$/, "$1 bagian — penyimpanan sebenarnya")
-        .replace(/^(\d+) media · (\d+) archives · (\d+) in trash$/, "$1 media · $2 arsip · $3 di sampah")
-        .replace(/^of (.+) \((\d+)% used\)$/, "dari $1 ($2% terpakai)")
-        .replace(/^(.+) used on (.+)$/, "$1 terpakai di $2")
-        .replace(/^Uploading (\d+) file(s?)$/, "Mengunggah $1 file")
-        .replace(/^(\d+) upload(s?) failed$/, "$1 unggahan gagal")
-        .replace(/^(\d+) queued$/, "$1 dalam antrean")
-        .replace(/^(\d+) done · queued to Telegram$/, "$1 selesai · diantrekan ke Telegram")
-        .replace(/^Clear (\d+) completed$/, "Bersihkan $1 yang selesai");
-    }
-    return source
+  // Every dynamic pattern contains at least one digit (`\d+`); skip regex suite otherwise.
+  if (!hasDigitOrDynamicHint(trimmed)) return value;
+
+  let transformed = trimmed;
+  if (locale === "id") {
+    transformed = trimmed
+      .replace(/^Show (\d+) more$/, "Tampilkan $1 lagi")
+      .replace(/^Show more \((\d+)\)$/, "Tampilkan lebih banyak ($1)")
+      .replace(/^\+(\d+) more$/, "+$1 lagi")
+      .replace(/^(\d+) item(s?) found$/, "$1 item ditemukan")
+      .replace(/^(\d+) folder(s?), (\d+) item(s?)$/, "$1 folder, $3 item")
+      .replace(/^(\d+) part(s?)$/, "$1 bagian")
+      .replace(/^(\d+) version(s?)$/, "$1 versi")
+      .replace(/^(\d+) qualit(?:y|ies)$/, "$1 kualitas")
+      .replace(/^(\d+) day(s?) left$/, "tersisa $1 hari")
+      .replace(/^Permanently deleted in (\d+) days$/, "Dihapus permanen dalam $1 hari")
+      .replace(/^No files match "(.+)"\.$/, 'Tidak ada file yang cocok dengan "$1".')
+      .replace(/^Resume \((\d+)\)$/, "Lanjutkan ($1)")
+      .replace(/^Process \((\d+)\)$/, "Proses ($1)")
+      .replace(/^Completed \((\d+)\)$/, "Selesai ($1)")
+      .replace(/^Ulangi (\d+) gagal$/, "Coba lagi $1 yang gagal")
+      .replace(/^(\d+) parts — the real storage$/, "$1 bagian — penyimpanan sebenarnya")
+      .replace(/^(\d+) media · (\d+) archives · (\d+) in trash$/, "$1 media · $2 arsip · $3 di sampah")
+      .replace(/^of (.+) \((\d+)% used\)$/, "dari $1 ($2% terpakai)")
+      .replace(/^(.+) used on (.+)$/, "$1 terpakai di $2")
+      .replace(/^Uploading (\d+) file(s?)$/, "Mengunggah $1 file")
+      .replace(/^(\d+) upload(s?) failed$/, "$1 unggahan gagal")
+      .replace(/^(\d+) queued$/, "$1 dalam antrean")
+      .replace(/^(\d+) done · queued to Telegram$/, "$1 selesai · diantrekan ke Telegram")
+      .replace(/^Clear (\d+) completed$/, "Bersihkan $1 yang selesai");
+  } else {
+    transformed = trimmed
       .replace(/^Tampilkan (\d+) lagi$/, "Show $1 more")
       .replace(/^Tampilkan lebih banyak \((\d+)\)$/, "Show more ($1)")
       .replace(/^\+(\d+) lagi$/, "+$1 more")
@@ -540,7 +563,7 @@ function translate(value: string, locale: Locale) {
       .replace(/^(\d+) kualitas$/, "$1 qualities")
       .replace(/^tersisa (\d+) hari$/, "$1 days left")
       .replace(/^Dihapus permanen dalam (\d+) hari$/, "Permanently deleted in $1 days")
-      .replace(/^Tidak ada file yang cocok dengan "(.+)"\.$/, "No files match \"$1\".")
+      .replace(/^Tidak ada file yang cocok dengan "(.+)"\.$/, 'No files match "$1".')
       .replace(/^Lanjutkan \((\d+)\)$/, "Resume ($1)")
       .replace(/^Proses \((\d+)\)$/, "Process ($1)")
       .replace(/^Selesai \((\d+)\)$/, "Completed ($1)")
@@ -550,54 +573,76 @@ function translate(value: string, locale: Locale) {
       .replace(/^(\d+) dalam antrean$/, "$1 queued")
       .replace(/^(\d+) selesai · diantrekan ke Telegram$/, "$1 done · queued to Telegram")
       .replace(/^Bersihkan (\d+) yang selesai$/, "Clear $1 completed");
-  };
-  const transformed = dynamic(trimmed);
-  if (transformed !== trimmed) return value.replace(trimmed, transformed);
+  }
 
-  return value;
+  return transformed !== trimmed ? value.replace(trimmed, transformed) : value;
+}
+
+function translateTextNode(node: Text, locale: Locale) {
+  const parent = node.parentElement;
+  if (!parent || ["SCRIPT", "STYLE", "INPUT", "TEXTAREA"].includes(parent.tagName)) return;
+  if (parent.closest(SKIP_TRANSLATE_SELECTOR)) return;
+  const source = node.textContent || "";
+  if (!source.trim()) return;
+  const prevOriginal = originalText.get(node);
+  const original =
+    !prevOriginal ||
+    (source !== prevOriginal &&
+      source !== translate(prevOriginal, "id") &&
+      source !== translate(prevOriginal, "en"))
+      ? source
+      : prevOriginal;
+  originalText.set(node, original);
+  const next = translate(original, locale);
+  if (node.textContent !== next) node.textContent = next;
+}
+
+function translateElementAttrs(el: Element, locale: Locale) {
+  if (el.closest(SKIP_TRANSLATE_SELECTOR)) return;
+  for (const attr of ["title", "aria-label", "placeholder"] as const) {
+    const value = el.getAttribute(attr);
+    if (!value) continue;
+    const originals = originalAttributes.get(el) || {};
+    const prevOriginal = originals[attr];
+    const original =
+      !prevOriginal ||
+      (value !== prevOriginal &&
+        value !== translate(prevOriginal, "id") &&
+        value !== translate(prevOriginal, "en"))
+        ? value
+        : prevOriginal;
+    const next = translate(original, locale);
+    if (value !== next) el.setAttribute(attr, next);
+    originals[attr] = original;
+    originalAttributes.set(el, originals);
+  }
+}
+
+function applyTranslationsToRoot(root: Node, locale: Locale) {
+  if (root.nodeType === Node.TEXT_NODE) {
+    translateTextNode(root as Text, locale);
+    return;
+  }
+  if (root.nodeType !== Node.ELEMENT_NODE) return;
+  const rootEl = root as Element;
+  if (rootEl.closest(SKIP_TRANSLATE_SELECTOR)) return;
+
+  const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
+  let node: Node | null;
+  while ((node = walker.nextNode())) {
+    translateTextNode(node as Text, locale);
+  }
+
+  if (rootEl.hasAttribute("title") || rootEl.hasAttribute("aria-label") || rootEl.hasAttribute("placeholder")) {
+    translateElementAttrs(rootEl, locale);
+  }
+  rootEl.querySelectorAll("[title], [aria-label], [placeholder]").forEach((el) => {
+    translateElementAttrs(el, locale);
+  });
 }
 
 function applyTranslations(locale: Locale) {
-  const root = document.body;
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  let node: Node | null;
-  while ((node = walker.nextNode())) {
-    const parent = node.parentElement;
-    if (!parent || ["SCRIPT", "STYLE", "INPUT", "TEXTAREA"].includes(parent.tagName)) continue;
-    if (parent.closest('[translate="no"]')) continue;
-    const source = node.textContent || "";
-    const prevOriginal = originalText.get(node);
-    const original =
-      !prevOriginal ||
-      (source !== prevOriginal &&
-       source !== translate(prevOriginal, "id") &&
-       source !== translate(prevOriginal, "en"))
-        ? source
-        : prevOriginal;
-    originalText.set(node, original);
-    const next = translate(original, locale);
-    if (node.textContent !== next) node.textContent = next;
-  }
-  document.querySelectorAll<HTMLElement>("[title], [aria-label], [placeholder]").forEach((el) => {
-    if (el.closest('[translate="no"]')) return;
-    for (const attr of ["title", "aria-label", "placeholder"]) {
-      const value = el.getAttribute(attr);
-      if (!value) continue;
-      const originals = originalAttributes.get(el) || {};
-      const prevOriginal = originals[attr];
-      const original =
-        !prevOriginal ||
-        (value !== prevOriginal &&
-         value !== translate(prevOriginal, "id") &&
-         value !== translate(prevOriginal, "en"))
-          ? value
-          : prevOriginal;
-      const next = translate(original, locale);
-      if (value !== next) el.setAttribute(attr, next);
-      originals[attr] = original;
-      originalAttributes.set(el, originals);
-    }
-  });
+  applyTranslationsToRoot(document.body, locale);
 }
 
 export function LanguageToggle() {
@@ -611,15 +656,37 @@ export function LanguageToggle() {
     document.documentElement.lang = next;
 
     // Let the App Router finish hydrating server-rendered children before changing their DOM.
-    // Otherwise a saved ID preference can replace English text while React is still hydrating,
-    // especially for async/streamed Server Components like /login.
+    // Incremental MutationObserver only processes newly added DOM subtrees (never rescanning
+    // all 3,500+ nodes across document.body on every selection or menu click).
     let observer: MutationObserver | null = null;
+    let rafId: number | null = null;
+    const pendingNodes = new Set<Node>();
     let cancelled = false;
+
+    const flushPending = () => {
+      rafId = null;
+      if (cancelled || pendingNodes.size === 0) return;
+      const curLocale = localeRef.current;
+      const batch = Array.from(pendingNodes);
+      pendingNodes.clear();
+      for (const n of batch) {
+        if (n.isConnected) applyTranslationsToRoot(n, curLocale);
+      }
+    };
 
     const start = () => {
       if (cancelled) return;
       applyTranslations(localeRef.current);
-      observer = new MutationObserver(() => applyTranslations(localeRef.current));
+      observer = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          for (const added of m.addedNodes) {
+            pendingNodes.add(added);
+          }
+        }
+        if (pendingNodes.size > 0 && rafId == null) {
+          rafId = requestAnimationFrame(flushPending);
+        }
+      });
       observer.observe(document.body, { childList: true, subtree: true });
     };
 
@@ -640,6 +707,8 @@ export function LanguageToggle() {
     return () => {
       cancelled = true;
       window.removeEventListener("load", scheduleStart);
+      if (rafId != null) cancelAnimationFrame(rafId);
+      pendingNodes.clear();
       observer?.disconnect();
     };
   }, []);

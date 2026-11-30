@@ -2597,3 +2597,29 @@ body:has(.viewer) .fup { display: none; }
    cursor: pointer;
  }
  .locale-toggle button.active { background: var(--ink); color: var(--card); }
+
+/* Scoped navigation loading & progressive list rendering */
+.content.is-loading-scope {
+  opacity: 0.62;
+  transition: opacity 0.14s ease;
+}
+.scope-loading-bar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  height: 2px;
+  width: 100%;
+  margin-bottom: 6px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  background-size: 50% 100%;
+  animation: scopeSlide 0.9s linear infinite;
+}
+@keyframes scopeSlide {
+  from { background-position: -100% 0; }
+  to { background-position: 200% 0; }
+}
+.load-more-row {
+  display: flex;
+  justify-content: center;
+  padding: 18px 0 6px;
+}

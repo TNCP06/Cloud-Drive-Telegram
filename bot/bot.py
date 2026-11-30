@@ -73,6 +73,7 @@ from db_ops import (  # noqa: F401  (re-exported)
     split_media_albums,
     tombstone_messages,
     upsert_thumbnail,
+    ensure_performance_indexes,
 )
 from indexing import (  # noqa: F401  (re-exported)
     warn_owner,
@@ -247,47 +248,10 @@ async def post_init(app: Application):
     app.bot_data["db"] = db
     log.info("PostgreSQL connection ready")
 
-    # Auto-migration: ensure parts table has file_id column & upload_jobs has is_private column
-    try:
-        await db.execute("ALTER TABLE parts ADD COLUMN IF NOT EXISTS file_id TEXT")
-        await db.execute("ALTER TABLE upload_jobs ADD COLUMN IF NOT EXISTS is_private INTEGER NOT NULL DEFAULT 0")
-        # thumb_missing: lets the hourly thumbnail sweep give up on a part Telegram will never
-        # thumbnail, instead of forwarding it to the owner (a notification) every hour forever.
-        await db.execute("ALTER TABLE parts ADD COLUMN IF NOT EXISTS thumb_missing INTEGER NOT NULL DEFAULT 0")
-        # thumbnails.source: marks a cover as Telegram's (blurry for video, replaceable), an
-        # ffmpeg frame, or a manual upload — the streamer's poster backfill only touches the
-        # first. schema.sql has it for a fresh volume; this adds it to an existing database.
-        await db.execute(
-            "ALTER TABLE thumbnails ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'telegram'"
-        )
-        await db.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS uq_upload_jobs_staged_path "
-            "ON upload_jobs(source_path) WHERE origin = 'upload'"
-        )
-        await db.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS uq_unpack_jobs_active_item "
-            "ON unpack_jobs(item_id) WHERE status IN ('queued','running')"
-        )
-        await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_purged_messages_pending "
-            "ON purged_messages(channel_msg_id) WHERE tg_deleted = 0"
-        )
-        await db.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_tags_name_ci ON tags(lower(name))")
-        await db.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS uq_folders_parent_name_ci "
-            "ON folders(parent_id, lower(name)) WHERE parent_id IS NOT NULL"
-        )
-        await db.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS uq_folders_root_name_ci "
-            "ON folders(lower(name)) WHERE parent_id IS NULL"
-        )
-        await db.execute("CREATE INDEX IF NOT EXISTS idx_upload_jobs_pending_id ON upload_jobs(id) WHERE status = 'pending'")
-        await db.execute("CREATE INDEX IF NOT EXISTS idx_unpack_jobs_queued_id ON unpack_jobs(id) WHERE status = 'queued'")
-        await db.execute("CREATE INDEX IF NOT EXISTS idx_tg_import_jobs_queued_id ON tg_import_jobs(id) WHERE status IN ('queued','downloaded','uploading')")
-        log.info("Migration: ensured file_id/thumb_missing on parts, is_private on upload_jobs, "
-                 "source on thumbnails")
-    except Exception as e:
-        pass
+    # Auto-migration: ensure columns and performance indexes exist independently so a single
+    # legacy uniqueness collision cannot skip subsequent query/join indexes.
+    await ensure_performance_indexes(db)
+    log.info("Migration: verified columns and performance indexes")
 
     # Auto-migration: realtime change-notification triggers for the web SSE endpoint
     # (/api/events). Statement-level NOTIFY on the tables the drive view enumerates so any

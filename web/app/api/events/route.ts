@@ -1,5 +1,5 @@
 import type { NextRequest } from "next/server";
-import { subscribeChanges } from "@/lib/driveEvents";
+import { getEventSeqs, subscribeChanges } from "@/lib/driveEvents";
 
 // Server-Sent Events stream: pushes tiny "something changed" signals to the browser whenever the
 // drive's data or an upload job changes (Postgres NOTIFYs raised by DB triggers — see schema.sql).
@@ -46,14 +46,15 @@ export async function GET(req: NextRequest) {
       // → `drive`, `upload_changed` → `upload` (data = source table name).
       unsubscribe = await subscribeChanges((channel, payload) => {
         const name = channel === "upload_changed" ? "upload" : "drive";
-        enqueue(`event: ${name}\ndata: ${payload}\n\n`);
+        const seq = getEventSeqs()[name];
+        enqueue(`event: ${name}\ndata: ${JSON.stringify({ table: payload, seq })}\n\n`);
       });
       if (req.signal.aborted) return cleanup();
 
       // Initial hello + periodic heartbeat comment so neither proxies nor the browser's QUIC/HTTP3
       // transport drop the connection as idle. Kept well under typical ~30s idle timeouts (the
       // source of the `ERR_QUIC_PROTOCOL_ERROR.QUIC_NETWORK_IDLE_TIMEOUT` console errors).
-      enqueue(`event: ready\ndata: ok\n\n`);
+      enqueue(`event: ready\ndata: ${JSON.stringify(getEventSeqs())}\n\n`);
       heartbeat = setInterval(() => enqueue(`: ping\n\n`), 15000);
     },
   });

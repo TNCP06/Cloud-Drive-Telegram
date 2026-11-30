@@ -1,11 +1,14 @@
 """Idempotent PostgreSQL operations. Each takes a `db` client (pg_db.PgClient) as its
 first arg. SQL uses `?` placeholders (the client rewrites them to psycopg `%s`)."""
 
+import logging
 import os
 import re
 
 from bot_config import OWNER_USER_ID
 from tg_helpers import slugify
+
+log = logging.getLogger("db_ops")
 
 
 async def is_user_authorized(db, user_id: int) -> bool:
@@ -385,3 +388,85 @@ async def upsert_thumbnail(db, part_id, mime, data_b64, source="telegram"):
         """,
         [part_id, mime, data_b64, source],
     )
+    # Harvested/deferred thumbnails write after `items` already triggered NOTIFY; emit a
+    # second notification so open UIs render the new cover image without a manual reload.
+    try:
+        await db.execute("SELECT pg_notify('drive_changed', 'thumbnails')")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_PERFORMANCE_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("parts.file_id", "ALTER TABLE parts ADD COLUMN IF NOT EXISTS file_id TEXT"),
+    ("upload_jobs.is_private", "ALTER TABLE upload_jobs ADD COLUMN IF NOT EXISTS is_private INTEGER NOT NULL DEFAULT 0"),
+    ("parts.thumb_missing", "ALTER TABLE parts ADD COLUMN IF NOT EXISTS thumb_missing INTEGER NOT NULL DEFAULT 0"),
+    ("thumbnails.source", "ALTER TABLE thumbnails ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'telegram'"),
+    ("idx_items_folder", "CREATE INDEX IF NOT EXISTS idx_items_folder ON items(folder_id)"),
+    (
+        "idx_items_active_scope",
+        "CREATE INDEX IF NOT EXISTS idx_items_active_scope ON items(is_private, folder_id, updated_at DESC) WHERE deleted_at IS NULL",
+    ),
+    (
+        "idx_items_trash_scope",
+        "CREATE INDEX IF NOT EXISTS idx_items_trash_scope ON items(is_private, folder_id, deleted_at DESC) WHERE deleted_at IS NOT NULL",
+    ),
+    ("idx_item_tags_tag", "CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag_id, item_id)"),
+    ("idx_parts_item_msg", "CREATE INDEX IF NOT EXISTS idx_parts_item_msg ON parts(item_id, channel_msg_id ASC)"),
+    ("idx_thumbnails_part", "CREATE INDEX IF NOT EXISTS idx_thumbnails_part ON thumbnails(part_id)"),
+    ("idx_subtitles_part", "CREATE INDEX IF NOT EXISTS idx_subtitles_part ON subtitles(part_id)"),
+    (
+        "idx_upload_jobs_pending_id",
+        "CREATE INDEX IF NOT EXISTS idx_upload_jobs_pending_id ON upload_jobs(id) WHERE status = 'pending'",
+    ),
+    (
+        "idx_download_jobs_queued_id",
+        "CREATE INDEX IF NOT EXISTS idx_download_jobs_queued_id ON download_jobs(id) WHERE status IN ('queued','downloaded','uploading')",
+    ),
+    (
+        "idx_download_jobs_active_source",
+        "CREATE INDEX IF NOT EXISTS idx_download_jobs_active_source ON download_jobs(source) WHERE status = 'downloading'",
+    ),
+    (
+        "idx_unpack_jobs_queued_id",
+        "CREATE INDEX IF NOT EXISTS idx_unpack_jobs_queued_id ON unpack_jobs(id) WHERE status = 'queued'",
+    ),
+    (
+        "idx_tg_import_jobs_queued_id",
+        "CREATE INDEX IF NOT EXISTS idx_tg_import_jobs_queued_id ON tg_import_jobs(id) WHERE status IN ('queued','downloaded','uploading')",
+    ),
+    (
+        "uq_upload_jobs_staged_path",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_upload_jobs_staged_path ON upload_jobs(source_path) WHERE origin = 'upload'",
+    ),
+    (
+        "uq_unpack_jobs_active_item",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_unpack_jobs_active_item ON unpack_jobs(item_id) WHERE status IN ('queued','running')",
+    ),
+    (
+        "idx_purged_messages_pending",
+        "CREATE INDEX IF NOT EXISTS idx_purged_messages_pending ON purged_messages(channel_msg_id) WHERE tg_deleted = 0",
+    ),
+    ("uq_tags_name_ci", "CREATE UNIQUE INDEX IF NOT EXISTS uq_tags_name_ci ON tags(lower(name))"),
+    (
+        "uq_folders_parent_name_ci",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_folders_parent_name_ci ON folders(parent_id, lower(name)) WHERE parent_id IS NOT NULL",
+    ),
+    (
+        "uq_folders_root_name_ci",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_folders_root_name_ci ON folders(lower(name)) WHERE parent_id IS NULL",
+    ),
+)
+
+
+async def ensure_performance_indexes(db) -> None:
+    """Idempotently ensure columns and indexes exist on pre-existing PostgreSQL volumes.
+
+    Each DDL statement runs in its own try/except block so a unique-index collision on
+    legacy rows logs a warning rather than silently aborting later non-unique indexes.
+    """
+    await ensure_purge_schema(db)
+    for label, sql in _PERFORMANCE_MIGRATIONS:
+        try:
+            await db.execute(sql)
+        except Exception as exc:  # noqa: BLE001 — keep non-conflicting indexes applying
+            log.warning("Auto-migration skipped for %s: %s", label, exc)

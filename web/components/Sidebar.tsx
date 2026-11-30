@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { memo, useState, useEffect, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
 import Image from "next/image";
 import { Icon } from "@/lib/icons";
@@ -39,7 +39,10 @@ const NAV_SHORTCUTS: Record<string, typeof SHORTCUTS[keyof typeof SHORTCUTS]> = 
   trash: SHORTCUTS.navTrash,
 };
 
-export function Sidebar({
+const SPECIAL_ORDER = ["image", "video", "archive"];
+const isSpecialTag = (name: string) => SPECIAL_ORDER.includes(name.toLowerCase());
+
+function SidebarComponent({
   view,
   tag,
   counts,
@@ -73,22 +76,21 @@ export function Sidebar({
   const setStorageOpen = onStorageOpenChange || setLocalStorageOpen;
   const storageBtnRef = useRef<HTMLButtonElement>(null);
 
-  // Type tags get their own collapsible group (kept in a fixed, intuitive order).
-  const SPECIAL_ORDER = ["image", "video", "archive"];
-  const isSpecialTag = (name: string) => SPECIAL_ORDER.includes(name.toLowerCase());
-  const mediaTags = tags
-    .filter((t) => isSpecialTag(t.name))
-    .sort(
-      (a, b) => SPECIAL_ORDER.indexOf(a.name.toLowerCase()) - SPECIAL_ORDER.indexOf(b.name.toLowerCase())
-    );
-  const regularTags = tags.filter((t) => !isSpecialTag(t.name));
-
-  // Sort regular tags by usage count (descending) — most-used first.
-  const sortedRegularTags = [...regularTags]
-    .sort((a, b) => (counts.tags[b.id] || 0) - (counts.tags[a.id] || 0));
-
-  const topRegularTags = sortedRegularTags.slice(0, 5);
-  const remainingTags = sortedRegularTags.slice(5);
+  const { mediaTags, topRegularTags, remainingTags } = useMemo(() => {
+    const media = tags
+      .filter((t) => isSpecialTag(t.name))
+      .sort(
+        (a, b) => SPECIAL_ORDER.indexOf(a.name.toLowerCase()) - SPECIAL_ORDER.indexOf(b.name.toLowerCase())
+      );
+    const regular = tags
+      .filter((t) => !isSpecialTag(t.name))
+      .sort((a, b) => (counts.tags[b.id] || 0) - (counts.tags[a.id] || 0));
+    return {
+      mediaTags: media,
+      topRegularTags: regular.slice(0, 5),
+      remainingTags: regular.slice(5),
+    };
+  }, [tags, counts.tags]);
 
   return (
     <aside className="sidebar">
@@ -281,6 +283,7 @@ export function Sidebar({
     </aside>
   );
 }
+export const Sidebar = memo(SidebarComponent);
 
 function StorageDetail({
   storage,

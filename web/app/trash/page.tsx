@@ -1,10 +1,14 @@
-import { getDriveData } from "@/lib/items";
+import { loadInitialDrivePage, type RawSearchParams } from "@/lib/driveSsr";
 import { DriveApp } from "@/components/DriveApp";
 
 // Bookmarkable route for the Trash view (7-day purge countdown).
 export const dynamic = "force-dynamic";
 
-export default async function TrashPage() {
-  const { files, tags, folders } = await getDriveData("main", "trash");
-  return <DriveApp files={files} tags={tags} folders={folders} initialView="trash" />;
+export default async function TrashPage({
+  searchParams,
+}: {
+  searchParams: Promise<RawSearchParams>;
+}) {
+  const data = await loadInitialDrivePage("main", "trash", await searchParams);
+  return <DriveApp {...data} />;
 }

@@ -44,14 +44,15 @@ export async function GET(
     return new NextResponse("Not found", { status: 404 });
   }
 
-  const etag = `W/"thumb-${id}"`;
+  const dataStr = String(row.data);
+  const etag = `"thumb-${id}-${String(row.source ?? "t")}-${dataStr.length}"`;
   const cacheControl = isPrivate === 1
     ? "private, max-age=86400, stale-while-revalidate=604800"
     : "public, max-age=604800, stale-while-revalidate=2592000";
 
-  // Fast 304 response if the client already has this thumbnail in cache
+  // Fast 304 response if the client already has this exact thumbnail version in cache
   const ifNoneMatch = req.headers.get("if-none-match");
-  if (ifNoneMatch && (ifNoneMatch === etag || ifNoneMatch === "*")) {
+  if (ifNoneMatch && (ifNoneMatch === etag || ifNoneMatch === `W/${etag}` || ifNoneMatch === "*")) {
     return new NextResponse(null, {
       status: 304,
       headers: {
@@ -61,7 +62,7 @@ export async function GET(
     });
   }
 
-  const body = new Uint8Array(Buffer.from(String(row.data), "base64"));
+  const body = new Uint8Array(Buffer.from(dataStr, "base64"));
   return new NextResponse(body, {
     status: 200,
     headers: {

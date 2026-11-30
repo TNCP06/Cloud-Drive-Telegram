@@ -20,7 +20,7 @@ export async function login(_prev: LoginState, formData: FormData): Promise<Logi
   });
 
   const from = String(formData.get("from") || "/");
-  redirect(from.startsWith("/") ? from : "/");
+  redirect(from.startsWith("/") && !from.startsWith("//") ? from : "/");
 }
 
 export async function logout() {

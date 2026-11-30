@@ -1,6 +1,45 @@
 // Data model used by the UI (shaped from Turso → mirrors the design model).
 
 export type Kind = "archive" | "media";
+export type DriveView = "all" | "recent" | "starred" | "trash" | "tag";
+export type DriveSpace = "main" | "private";
+
+export interface FolderStat {
+  items: number;
+  subfolders: number;
+  directItems: number;
+  directSubfolders: number;
+}
+
+export interface DriveCounts {
+  all: number;
+  recent: number;
+  starred: number;
+  trash: number;
+  tags: Record<number, number>;
+}
+
+export interface DriveStorageSummary {
+  totalBytes: number;
+  untaggedBytes: number;
+  tagBytes: Record<number, number>;
+}
+
+export interface DriveShell {
+  folders: Folder[];
+  folderStats: Record<number, FolderStat>;
+  tags: Tag[];
+  counts: DriveCounts;
+  storage: DriveStorageSummary;
+}
+
+export interface DriveScopeResponse {
+  files: DriveFile[];
+  hasMore: boolean;
+  totalCount: number;
+  scopeKey: string;
+  shell?: DriveShell;
+}
 
 export interface GalleryPart {
   partId: number;

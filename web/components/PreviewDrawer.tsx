@@ -125,7 +125,8 @@ export function PreviewDrawer({
   const router = useRouter();
   // Fine-grained file type (PDF/Word/Excel/…) derived from the part's file name.
   const ft = fileTypeFor(item);
-  const itemTags = item.tags.map((id) => tags.find((t) => t.id === id)).filter(Boolean) as Tag[];
+  const tagMap = useMemo(() => new Map<number, Tag>(tags.map((t) => [t.id, t])), [tags]);
+  const itemTags = item.tags.map((id) => tagMap.get(id)).filter(Boolean) as Tag[];
 
   const hasVariants = Boolean(item.variants && item.variants.length > 1);
   const [editing, setEditing] = useState(initialEditing);
@@ -273,9 +274,9 @@ export function PreviewDrawer({
     setShowDetails(initialEditing || initialShowDetails);
     setTitle(item.name);
     setKind(item.kind);
-    setTagsText(item.tags.map((id) => tags.find((t) => t.id === id)?.name).filter(Boolean).join(", "));
+    setTagsText(item.tags.map((id) => tagMap.get(id)?.name).filter(Boolean).join(", "));
     setThumbMsg(null);
-  }, [item.id, item.name, item.kind, item.tags, tags, initialEditing, initialShowDetails]);
+  }, [item.id, item.name, item.kind, item.tags, tagMap, initialEditing, initialShowDetails]);
 
   // A fresh photo/part always starts un-rotated and un-zoomed.
   useEffect(() => {
