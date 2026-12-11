@@ -8,8 +8,8 @@ import type { DriveSpace, DriveView } from "@/lib/types";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const VALID_VIEWS = new Set<DriveView>(["all", "recent", "starred", "trash", "tag"]);
-const VALID_SORTS = new Set(["modified", "added", "name", "size", "kind"]);
+const VALID_VIEWS = new Set<DriveView>(["all", "recent", "watched", "starred", "trash", "tag"]);
+const VALID_SORTS = new Set(["modified", "watched", "added", "name", "size", "kind"]);
 
 function parsePositiveInt(raw: string | null): number | null {
   if (!raw) return null;

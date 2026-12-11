@@ -371,6 +371,23 @@ const translations: Record<string, string> = {
   "Fullscreen (F)": "Layar penuh (F)",
   "Close (Esc)": "Tutup (Esc)",
   "Update thumbnail…": "Perbarui thumbnail…",
+  "Recent Watch": "Terakhir Ditonton",
+  "Continue Watching": "Lanjutkan Menonton",
+  "See all": "Lihat semua",
+  Watched: "Selesai",
+  "Last watched": "Terakhir ditonton",
+  "Clear watch history": "Hapus riwayat tontonan",
+  "Remove from watch history": "Hapus dari riwayat tontonan",
+  "Mark as watched": "Tandai sudah ditonton",
+  "Mark as unwatched": "Tandai belum ditonton",
+  "Open folder": "Buka folder",
+  "Watch progress": "Progres tontonan",
+  "No watch history yet": "Belum ada riwayat tontonan",
+  "Videos you watch for at least 5 seconds will appear here so you can resume anytime.": "Video yang ditonton minimal 5 detik akan muncul di sini agar mudah dilanjutkan kapan saja.",
+  "Clear all items from Recent Watch in this space? Your files and folders will not be deleted.": "Hapus semua item dari Terakhir Ditonton di ruang ini? File dan folder Anda tidak akan dihapus.",
+  "Up Next": "Berikutnya",
+  "Play Next": "Putar Berikutnya",
+  "Skip forward 83s (opening / intro)": "Lewati maju 83 dtk (opening / intro)",
 };
 
 const indonesianToEnglish: Record<string, string> = {
@@ -500,7 +517,7 @@ for (const [id, en] of Object.entries(indonesianToEnglish)) {
 }
 
 const SKIP_TRANSLATE_SELECTOR =
-  '[translate="no"], .fname, .litem-name, .dp-name, .viewer-name, .chip, .tag-row .name, .row .rname .t, .up-job-title, .up-job-path';
+  '[translate="no"], .fname, .litem-name, .dp-name, .viewer-name, .cw-name, .watch-folder-pill span, .viewer-upnext-title, .chip, .tag-row .name, .row .rname .t, .up-job-title, .up-job-path';
 
 function hasDigitOrDynamicHint(s: string): boolean {
   for (let i = 0; i < s.length; i++) {

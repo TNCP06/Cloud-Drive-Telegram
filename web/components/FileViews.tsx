@@ -5,8 +5,8 @@ import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } fr
 import { Icon } from "@/lib/icons";
 import { TAG_COLORS } from "@/lib/kinds";
 import { fileTypeFor, displayName } from "@/lib/fileType";
-import { fmtSize, fmtDate, trashDaysLeft } from "@/lib/format";
-import type { DriveFile, Tag, Folder } from "@/lib/types";
+import { fmtSize, fmtDate, fmtDuration, trashDaysLeft } from "@/lib/format";
+import type { DriveFile, Tag, Folder, WatchProgress } from "@/lib/types";
 
 /* ---- Client-only text (timestamps) ----
    suppressHydrationWarning silences timezone differences between VPS SSR (UTC)
@@ -91,6 +91,10 @@ export interface ItemProps {
   showExtensions?: boolean;
   /** Show per-card detail items (size/date/tags). Off = name only. */
   showDetails?: boolean;
+  /** Optional parent folder name (shown as clickable series pill in Recent Watch). */
+  folderName?: string | null;
+  /** Jump into the item's parent folder. */
+  onJumpToFolder?: (folderId: number | null) => void;
 }
 
 export interface FolderProps {
@@ -121,13 +125,48 @@ function areFolderPropsEqual(prev: FolderProps, next: FolderProps): boolean {
 function areItemPropsEqual(prev: ItemProps, next: ItemProps): boolean {
   return (
     prev.item === next.item &&
+    prev.item.watch === next.item.watch &&
     prev.selected === next.selected &&
     prev.focused === next.focused &&
     prev.versionCount === next.versionCount &&
     prev.showExtensions === next.showExtensions &&
     prev.showDetails === next.showDetails &&
+    prev.folderName === next.folderName &&
     prev.tags === next.tags &&
     prev.tagMap === next.tagMap
+  );
+}
+
+function watchPct(w: WatchProgress | null | undefined): number | null {
+  if (!w) return null;
+  if (w.completed) return 100;
+  if (w.durationSec > 0) return Math.min(100, Math.max(4, Math.round((w.positionSec / w.durationSec) * 100)));
+  return w.positionSec > 0 ? 15 : null;
+}
+
+function watchLabel(w: WatchProgress): string {
+  if (w.completed) {
+    return w.durationSec > 0 ? `Watched · ${fmtDuration(w.durationSec)}` : "Watched";
+  }
+  return w.durationSec > 0
+    ? `${fmtDuration(w.positionSec)} / ${fmtDuration(w.durationSec)}`
+    : fmtDuration(w.positionSec);
+}
+
+function WatchThumbOverlay({ watch, compact = false }: { watch?: WatchProgress | null; compact?: boolean }) {
+  const pct = watchPct(watch);
+  if (!watch || pct == null) return null;
+  return (
+    <>
+      {!compact && (
+        <span className={"watch-badge" + (watch.completed ? " done" : "")}>
+          {watch.completed ? "Watched" : fmtDuration(watch.positionSec)}
+        </span>
+      )}
+      <span className={"watch-bar" + (watch.completed ? " done" : "")} aria-hidden>
+        <span style={{ width: `${pct}%` }} />
+      </span>
+    </>
   );
 }
 
@@ -409,6 +448,8 @@ function FileCardComponent({
   onSelectToggle,
   showExtensions = false,
   showDetails = true,
+  folderName,
+  onJumpToFolder,
 }: ItemProps) {
   const itemTags = tagMap
     ? (item.tags.map((id) => tagMap.get(id)).filter(Boolean) as Tag[])
@@ -424,6 +465,7 @@ function FileCardComponent({
           ) : (
             <TypeTile item={item} size={40} />
           )}
+          <WatchThumbOverlay watch={item.watch} />
         </div>
         {item.thumb && fileTypeFor(item).preview === "video" && (
           <span className="video-thumb-play-overlay">
@@ -471,6 +513,15 @@ function FileCardComponent({
         <div className="meta">
           {item.trashed && item.deletedAt != null ? (
             <ClientText render={() => `Permanently deleted in ${trashDaysLeft(item.deletedAt!)} days`} />
+          ) : folderName !== undefined && item.watch ? (
+            <>
+              {`${watchLabel(item.watch)} · `}
+              <ClientText render={() => fmtDate(item.watch!.watchedAt)} />
+            </>
+          ) : item.watch ? (
+            <>
+              {`${watchLabel(item.watch)} · ${fmtSize(item.size)}`}
+            </>
           ) : (
             <>
               {`${fmtSize(item.size)}${item.parts > 1 ? ` · ${item.parts} parts` : ""} · `}
@@ -478,6 +529,20 @@ function FileCardComponent({
             </>
           )}
         </div>
+      )}
+      {folderName && item.folderId != null && onJumpToFolder && (
+        <button
+          type="button"
+          className="watch-folder-pill"
+          title={`Open folder: ${folderName}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onJumpToFolder(item.folderId);
+          }}
+        >
+          <Icon name="folder" size={12} />
+          <span>{folderName}</span>
+        </button>
       )}
       <VersionBadge item={item} versionCount={versionCount} onPickFamily={onPickFamily} />
       {showDetails && itemTags.length > 0 && (
@@ -514,6 +579,8 @@ function FileRowComponent({
   onSelectToggle,
   showExtensions = false,
   showDetails = true,
+  folderName,
+  onJumpToFolder,
 }: ItemProps) {
   const ft = fileTypeFor(item);
   const itemTags = tagMap
@@ -544,6 +611,7 @@ function FileRowComponent({
             ) : (
               <Icon name={ft.icon} size={19} stroke={1.5} style={{ color: ft.tint }} />
             )}
+            <WatchThumbOverlay watch={item.watch} compact />
           </div>
           {item.thumb && ft.preview === "video" && (
             <span className="video-thumb-play-overlay">
@@ -555,6 +623,24 @@ function FileRowComponent({
           <div className="t" title={item.name}>
             {displayName(item, showExtensions)}
             {item.version && <span className="ver" style={{ marginLeft: 8 }}>{item.version}</span>}
+            {item.watch && (
+              <span className={"watch-inline-pill" + (item.watch.completed ? " done" : "")}>
+                {watchLabel(item.watch)}
+              </span>
+            )}
+            {folderName && item.folderId != null && onJumpToFolder && (
+              <button
+                type="button"
+                className="watch-folder-pill inline"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onJumpToFolder(item.folderId);
+                }}
+              >
+                <Icon name="folder" size={11} />
+                <span>{folderName}</span>
+              </button>
+            )}
             {(versionCount ?? 1) > 1 && onPickFamily && (
               <button
                 className="vermore"
@@ -665,6 +751,8 @@ function FileTileComponent({
   onSelectToggle,
   showExtensions = false,
   showDetails = true,
+  folderName,
+  onJumpToFolder,
 }: ItemProps) {
   const ft = fileTypeFor(item);
   const itemTags = tagMap
@@ -679,6 +767,7 @@ function FileTileComponent({
           ) : (
             <Icon name={ft.icon} size={26} stroke={1.5} style={{ color: ft.tint }} />
           )}
+          <WatchThumbOverlay watch={item.watch} compact />
         </div>
         {item.thumb && ft.preview === "video" && (
           <span className="video-thumb-play-overlay">
@@ -692,10 +781,23 @@ function FileTileComponent({
         </div>
         {showDetails && (
           <div className="meta">
-            {ft.label}
-            {item.size ? ` · ${fmtSize(item.size)}` : ""}
-            {item.version ? ` · ${item.version}` : ""}
+            {item.watch
+              ? watchLabel(item.watch)
+              : `${ft.label}${item.size ? ` · ${fmtSize(item.size)}` : ""}${item.version ? ` · ${item.version}` : ""}`}
           </div>
+        )}
+        {folderName && item.folderId != null && onJumpToFolder && (
+          <button
+            type="button"
+            className="watch-folder-pill"
+            onClick={(e) => {
+              e.stopPropagation();
+              onJumpToFolder(item.folderId);
+            }}
+          >
+            <Icon name="folder" size={11} />
+            <span>{folderName}</span>
+          </button>
         )}
         {showDetails && itemTags.length > 0 && (
           <div className="tags">
@@ -729,6 +831,8 @@ function FileContentComponent({
   onSelectToggle,
   showExtensions = false,
   showDetails = true,
+  folderName,
+  onJumpToFolder,
 }: ItemProps) {
   const ft = fileTypeFor(item);
   const itemTags = tagMap
@@ -746,6 +850,7 @@ function FileContentComponent({
               <Icon name={ft.icon} size={26} stroke={1.5} style={{ color: ft.tint }} />
             </div>
           )}
+          <WatchThumbOverlay watch={item.watch} compact />
         </div>
         {item.thumb && ft.preview === "video" && (
           <span className="video-thumb-play-overlay">
@@ -772,10 +877,24 @@ function FileContentComponent({
         </div>
         {showDetails && (
           <div className="meta">
+            {item.watch ? `${watchLabel(item.watch)} · ` : ""}
             {ft.label} · {fmtSize(item.size)}
             {item.parts > 1 ? ` · ${item.parts} parts` : ""} ·{" "}
-            <ClientText render={() => fmtDate(item.modified)} />
+            <ClientText render={() => fmtDate(item.watch?.watchedAt ?? item.modified)} />
           </div>
+        )}
+        {folderName && item.folderId != null && onJumpToFolder && (
+          <button
+            type="button"
+            className="watch-folder-pill"
+            onClick={(e) => {
+              e.stopPropagation();
+              onJumpToFolder(item.folderId);
+            }}
+          >
+            <Icon name="folder" size={11} />
+            <span>{folderName}</span>
+          </button>
         )}
         {showDetails && itemTags.length > 0 && (
           <div className="tags">
@@ -817,6 +936,11 @@ function FileListItemComponent({
       <span className="litem-name" title={item.name}>
         {displayName(item, showExtensions)}
       </span>
+      {item.watch && (
+        <span className={"watch-inline-pill" + (item.watch.completed ? " done" : "")}>
+          {item.watch.completed ? "Watched" : fmtDuration(item.watch.positionSec)}
+        </span>
+      )}
       <button
         className="litem-kebab"
         title="Actions"

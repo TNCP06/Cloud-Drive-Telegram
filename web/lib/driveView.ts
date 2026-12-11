@@ -89,6 +89,15 @@ export const SORTS: Record<string, { label: string; fn: (a: DriveFile, b: DriveF
     label: "Last modified",
     fn: (a, b, order) => (order === "asc" ? a.modified - b.modified : b.modified - a.modified),
   },
+  watched: {
+    label: "Last watched",
+    fn: (a, b, order) => {
+      const wa = a.watch?.watchedAt ?? 0;
+      const wb = b.watch?.watchedAt ?? 0;
+      if (wa !== wb) return order === "asc" ? wa - wb : wb - wa;
+      return order === "asc" ? a.modified - b.modified : b.modified - a.modified;
+    },
+  },
   added: {
     label: "Date added",
     fn: (a, b, order) => (order === "asc" ? a.added - b.added : b.added - a.added),
@@ -120,7 +129,8 @@ export type FileAction =
   | { type: "restore"; ids: number[] }
   | { type: "remove"; ids: number[] }
   | { type: "meta"; id: number; title: string; kind: DriveFile["kind"] }
-  | { type: "move"; ids: number[]; folderId: number | null };
+  | { type: "move"; ids: number[]; folderId: number | null }
+  | { type: "watch"; id: number; watch: DriveFile["watch"] };
 
 export function fileReducer(state: DriveFile[], a: FileAction): DriveFile[] {
   switch (a.type) {
@@ -166,6 +176,8 @@ export function fileReducer(state: DriveFile[], a: FileAction): DriveFile[] {
       });
     case "move":
       return state.map((f) => (a.ids.includes(f.id) ? { ...f, folderId: a.folderId } : f));
+    case "watch":
+      return state.map((f) => (f.id === a.id ? { ...f, watch: a.watch } : f));
     default:
       return state;
   }

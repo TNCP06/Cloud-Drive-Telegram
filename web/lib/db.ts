@@ -26,7 +26,34 @@ type QueryResult = { rows: Record<string, unknown>[]; rowCount?: number | null; 
 const globalForDb = globalThis as unknown as {
   _cdtPool?: Pool;
   _cdtDemo?: Promise<Queryable>;
+  _cdtWatchReady?: Promise<void>;
 };
+
+async function ensureWatchHistorySchema(q: Queryable): Promise<void> {
+  if (!globalForDb._cdtWatchReady) {
+    globalForDb._cdtWatchReady = (async () => {
+      await q.query(
+        `CREATE TABLE IF NOT EXISTS watch_history (
+           item_id      BIGINT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+           part_id      BIGINT REFERENCES parts(id) ON DELETE SET NULL,
+           position_sec DOUBLE PRECISION NOT NULL DEFAULT 0,
+           duration_sec DOUBLE PRECISION NOT NULL DEFAULT 0,
+           completed    INTEGER NOT NULL DEFAULT 0,
+           watched_at   TEXT NOT NULL DEFAULT now_text()
+         )`,
+        []
+      );
+      await q.query(
+        "CREATE INDEX IF NOT EXISTS idx_watch_history_watched_at ON watch_history(watched_at DESC)",
+        []
+      );
+    })().catch((err) => {
+      globalForDb._cdtWatchReady = undefined;
+      throw err;
+    });
+  }
+  await globalForDb._cdtWatchReady;
+}
 
 function connect(): Promise<Queryable> {
   if (DEMO) {
@@ -43,11 +70,14 @@ function connect(): Promise<Queryable> {
     return globalForDb._cdtDemo;
   }
 
-  globalForDb._cdtPool ??= new Pool({
-    connectionString: process.env.DATABASE_URL,
-    max: 10,
-  });
-  return Promise.resolve(globalForDb._cdtPool as unknown as Queryable);
+  if (!globalForDb._cdtPool) {
+    globalForDb._cdtPool = new Pool({
+      connectionString: process.env.DATABASE_URL,
+      max: 10,
+    });
+  }
+  const pool = globalForDb._cdtPool as unknown as Queryable;
+  return ensureWatchHistorySchema(pool).then(() => pool);
 }
 
 // `?` → `$1, $2, …`. The app's SQL never contains a literal `?` outside placeholders.

@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import type { WatchProgress } from "@/lib/types";
 // plyr 3.8.4 resolves to its untyped source here, and `tsc` and `next build` disagree over whether
 // that is an error — so suppress with `@ts-ignore` (never "unused") rather than `@ts-expect-error`.
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
@@ -42,20 +43,36 @@ function readLoopPref(): boolean {
 const PROGRESS_KEY = (id: number) => `video-progress:${id}`;
 const RESUME_MIN_S = 5;
 const RESUME_TAIL_S = 15;
-function readProgress(id?: number): number | null {
+const SKIP_INTRO_SEC = 83;
+const SERVER_SYNC_INTERVAL_MS = 10_000;
+
+function tailThreshold(duration: number): number {
+  return duration > 0 ? Math.min(RESUME_TAIL_S, duration * 0.08) : 0;
+}
+
+function readProgress(id?: number): { t: number; ts: number } | null {
   if (id == null) return null;
   try {
-    const v = localStorage.getItem(PROGRESS_KEY(id));
-    return v !== null ? Number(v) : null;
+    const raw = localStorage.getItem(PROGRESS_KEY(id));
+    if (raw == null) return null;
+    if (raw.startsWith("{")) {
+      const parsed = JSON.parse(raw) as { t?: unknown; ts?: unknown };
+      const t = Number(parsed.t);
+      if (!Number.isFinite(t)) return null;
+      return { t, ts: Number(parsed.ts ?? 0) || 0 };
+    }
+    const t = Number(raw);
+    return Number.isFinite(t) ? { t, ts: 0 } : null;
   } catch {
     return null;
   }
 }
 function writeProgress(id: number, t: number, duration: number) {
+  const tail = tailThreshold(duration);
   // Don't persist trivially-early or basically-finished positions.
-  if (!(t > RESUME_MIN_S) || (duration && t >= duration - RESUME_TAIL_S)) return;
+  if (!(t > RESUME_MIN_S) || (duration > 0 && t >= duration - tail)) return;
   try {
-    localStorage.setItem(PROGRESS_KEY(id), String(Math.floor(t)));
+    localStorage.setItem(PROGRESS_KEY(id), JSON.stringify({ t: Math.floor(t), ts: Date.now() }));
   } catch {}
 }
 function clearProgress(id: number) {
@@ -426,6 +443,11 @@ export function VideoPlayer({
   src,
   poster,
   partId,
+  itemId,
+  initialWatch,
+  onWatchProgress,
+  nextEpisodeTitle,
+  onPlayNextEpisode,
   qualities,
   subVersion = 0,
   onToggleFullscreen,
@@ -433,6 +455,11 @@ export function VideoPlayer({
   src: string;
   poster?: string;
   partId?: number;
+  itemId?: number;
+  initialWatch?: WatchProgress | null;
+  onWatchProgress?: (itemId: number, watch: WatchProgress) => void;
+  nextEpisodeTitle?: string | null;
+  onPlayNextEpisode?: () => void;
   qualities?: VideoQualityOption[];
   subVersion?: number;
   onToggleFullscreen?: () => void;
@@ -440,14 +467,30 @@ export function VideoPlayer({
   const videoRef = useRef<HTMLVideoElement>(null);
   const posterDims = useRef<{ w: number; h: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [skipHud, setSkipHud] = useState<string | null>(null);
+  const [upNextVisible, setUpNextVisible] = useState(false);
+  const skipHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Stable ref for the fullscreen callback so the main Plyr effect never re-fires
-  // when the parent re-renders with a new function identity (which would destroy the
-  // player mid-playback).
+  // Stable refs for callbacks/initial metadata so the main Plyr effect only re-runs
+  // when `src`, `partId`, or `subVersion` changes (never destroying the player mid-playback).
   const onToggleFsRef = useRef(onToggleFullscreen);
   onToggleFsRef.current = onToggleFullscreen;
   const qualitiesRef = useRef(qualities);
   qualitiesRef.current = qualities;
+  const itemIdRef = useRef(itemId);
+  itemIdRef.current = itemId;
+  const initialWatchRef = useRef(initialWatch);
+  initialWatchRef.current = initialWatch;
+  const onWatchProgressRef = useRef(onWatchProgress);
+  onWatchProgressRef.current = onWatchProgress;
+  const onPlayNextRef = useRef(onPlayNextEpisode);
+  onPlayNextRef.current = onPlayNextEpisode;
+  const nextTitleRef = useRef(nextEpisodeTitle);
+  nextTitleRef.current = nextEpisodeTitle;
+
+  useEffect(() => () => {
+    if (skipHudTimerRef.current) clearTimeout(skipHudTimerRef.current);
+  }, []);
 
   // Resolve poster dimensions (a data-URL thumbnail → loads instantly) so the
   // letterbox hit-test works even before the video reports its own size.
@@ -474,10 +517,13 @@ export function VideoPlayer({
     const video = videoRef.current;
     if (!video) return;
 
+    setUpNextVisible(false);
+    setSkipHud(null);
     let player: Plyr | null = null;
     let destroyed = false;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
     let cleanupSeekOpt: (() => void) | undefined;
+    let removePageHide: (() => void) | undefined;
     const controller = new AbortController();
 
     const handleVideoError = () => {
@@ -674,6 +720,40 @@ export function VideoPlayer({
         );
       };
 
+      const addSkipIntroButton = () => {
+        const bar = videoRef.current?.closest(".plyr")?.querySelector(".plyr__controls");
+        const vid = videoRef.current;
+        if (!bar || !vid || bar.querySelector(".tcd-skip83")) return;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "plyr__controls__item plyr__control tcd-skip83";
+        btn.setAttribute("aria-label", `Skip +${SKIP_INTRO_SEC}s`);
+        btn.innerHTML =
+          `<span class="tcd-skip83-label">+${SKIP_INTRO_SEC}s</span>` +
+          `<span class="plyr__tooltip">Skip +${SKIP_INTRO_SEC}s (S)</span>`;
+        btn.addEventListener("click", () => {
+          const dur = vid.duration;
+          const nextTime =
+            Number.isFinite(dur) && dur > 0
+              ? Math.min(Math.max(0, dur - 0.5), vid.currentTime + SKIP_INTRO_SEC)
+              : vid.currentTime + SKIP_INTRO_SEC;
+          if (player) player.currentTime = nextTime;
+          else vid.currentTime = nextTime;
+          setSkipHud(`+${SKIP_INTRO_SEC}s`);
+          if (skipHudTimerRef.current) clearTimeout(skipHudTimerRef.current);
+          skipHudTimerRef.current = setTimeout(() => setSkipHud(null), 900);
+          vid.dispatchEvent(new Event("tcd-sync-progress"));
+        });
+        bar.insertBefore(
+          btn,
+          bar.querySelector(".tcd-loop") ??
+            bar.querySelector('[data-plyr="captions"]') ??
+            bar.querySelector('[data-plyr="settings"]') ??
+            bar.querySelector('[data-plyr="pip"]') ??
+            bar.querySelector('[data-plyr="fullscreen"]')
+        );
+      };
+
       player.on("ready", () => {
         const { volume, muted } = readSavedVolume();
         if (player) {
@@ -682,13 +762,18 @@ export function VideoPlayer({
         }
         if (videoRef.current) videoRef.current.loop = readLoopPref();
         addLoopButton();
+        addSkipIntroButton();
         videoRef.current?.focus();
       });
 
-      const clearVideoError = () => setError(null);
+      const clearVideoError = () => {
+        setError(null);
+        setUpNextVisible(false);
+      };
       player.on("error", handleVideoError);
       player.on("playing", clearVideoError);
-      player.on("canplay", clearVideoError);
+      player.on("seeking", () => setUpNextVisible(false));
+      player.on("canplay", () => setError(null));
 
       // Persist any user volume/mute change for the next video and next session.
       player.on("volumechange", () => {
@@ -710,26 +795,45 @@ export function VideoPlayer({
       player.on("captionsenabled", persistCaptionLang);
       player.on("captionsdisabled", persistCaptionLang);
 
-      // Resume from the last watched position and keep it up to date while playing. Seek once the
-      // duration is known (loadedmetadata); autoplay then continues from there instead of the start.
+      // Resume from the last watched position and sync to PostgreSQL + localStorage.
+      // Cross-device DB progress takes priority unless localStorage was updated more recently.
+      let syncWatchServer: ((cur: number, dur: number, completed: boolean, beacon?: boolean) => void) | null = null;
       if (partId != null) {
         const qualityPartIds = qualitiesRef.current?.map((q) => q.partId);
         let hasResumed = false;
         const resume = () => {
           if (hasResumed) return;
           hasResumed = true;
-          let saved = readProgress(partId);
-          if (saved == null && qualityPartIds) {
+          const dbWatch = initialWatchRef.current;
+          const matchesPart =
+            dbWatch &&
+            (dbWatch.partId == null ||
+              dbWatch.partId === partId ||
+              (qualityPartIds?.includes(dbWatch.partId) ?? false));
+          let localBest = readProgress(partId);
+          if (localBest == null && qualityPartIds) {
             for (const qId of qualityPartIds) {
               const p = readProgress(qId);
               if (p != null) {
-                saved = p;
+                localBest = p;
                 break;
               }
             }
           }
+          let saved: number | null = null;
+          if (matchesPart && dbWatch) {
+            if (localBest && localBest.ts > dbWatch.watchedAt) {
+              saved = localBest.t;
+            } else if (!dbWatch.completed) {
+              saved = dbWatch.positionSec;
+            }
+          } else if (localBest) {
+            saved = localBest.t;
+          }
+
           const dur = videoRef.current?.duration ?? 0;
-          if (saved != null && saved > RESUME_MIN_S && (!dur || saved < dur - RESUME_TAIL_S)) {
+          const tail = tailThreshold(dur);
+          if (saved != null && saved > RESUME_MIN_S && (!dur || saved < dur - tail)) {
             try {
               if (player) player.currentTime = saved;
             } catch {}
@@ -738,13 +842,59 @@ export function VideoPlayer({
         player.on("loadedmetadata", resume);
         if ((videoRef.current?.readyState ?? 0) >= 1) resume(); // metadata already loaded
 
-        const saveProg = () => {
+        let lastServerSyncAt = 0;
+        let lastSyncSignature = "";
+        syncWatchServer = (cur: number, dur: number, completed: boolean, beacon = false) => {
+          const targetItemId = itemIdRef.current;
+          if (!targetItemId) return;
+          const safeDur = Number.isFinite(dur) && dur > 0 ? dur : 0;
+          const tail = tailThreshold(safeDur);
+          const isCompleted = completed || (safeDur > 20 && cur >= safeDur - tail);
+          const pos = isCompleted ? 0 : Math.max(0, Math.floor(cur));
+          if (!isCompleted && pos < RESUME_MIN_S) return;
+
+          const sig = `${targetItemId}:${partId}:${pos}:${isCompleted ? 1 : 0}`;
+          if (sig === lastSyncSignature) return;
+          lastSyncSignature = sig;
+          lastServerSyncAt = Date.now();
+
+          onWatchProgressRef.current?.(targetItemId, {
+            partId,
+            positionSec: pos,
+            durationSec: safeDur,
+            completed: isCompleted,
+            watchedAt: Date.now(),
+          });
+
+          const payload = JSON.stringify({
+            itemId: targetItemId,
+            partId,
+            positionSec: pos,
+            durationSec: safeDur,
+            completed: isCompleted,
+          });
+          if (beacon && typeof navigator !== "undefined" && navigator.sendBeacon) {
+            navigator.sendBeacon("/api/watch-progress", new Blob([payload], { type: "application/json" }));
+            return;
+          }
+          void fetch("/api/watch-progress", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: payload,
+            keepalive: beacon,
+          }).catch(() => {});
+        };
+
+        const saveProg = (forceServer = false, beacon = false) => {
           if (!player) return;
           const cur = player.currentTime;
           const dur = videoRef.current?.duration ?? 0;
           writeProgress(partId, cur, dur);
           if (qualityPartIds) {
             for (const qId of qualityPartIds) writeProgress(qId, cur, dur);
+          }
+          if (forceServer || Date.now() - lastServerSyncAt >= SERVER_SYNC_INTERVAL_MS) {
+            syncWatchServer?.(cur, dur, false, beacon);
           }
         };
 
@@ -753,15 +903,29 @@ export function VideoPlayer({
           const now = Date.now();
           if (!player || now - lastSave < 5000) return; // throttle (timeupdate fires ~4×/s)
           lastSave = now;
-          saveProg();
+          saveProg(false);
         });
-        player.on("pause", saveProg);
+        player.on("pause", () => saveProg(true));
+        const onSyncEvent = () => saveProg(true);
+        video.addEventListener("tcd-sync-progress", onSyncEvent);
+        const onPageHide = () => saveProg(true, true);
+        window.addEventListener("pagehide", onPageHide);
+        removePageHide = () => {
+          video.removeEventListener("tcd-sync-progress", onSyncEvent);
+          window.removeEventListener("pagehide", onPageHide);
+        };
+
         player.on("ended", () => {
           clearProgress(partId);
           if (qualityPartIds) {
             for (const qId of qualityPartIds) clearProgress(qId);
           }
-        }); // watched to the end → next open restarts
+          const dur = videoRef.current?.duration ?? 0;
+          syncWatchServer?.(0, dur, true);
+          if (!videoRef.current?.loop && onPlayNextRef.current && nextTitleRef.current) {
+            setUpNextVisible(true);
+          }
+        }); // watched to the end → next open restarts from 00:00 while history marks Watched
       }
 
       // Live subtitle loading: a just-opened/just-uploaded video is subtitled on demand by the
@@ -808,6 +972,7 @@ export function VideoPlayer({
     return () => {
       destroyed = true;
       cleanupSeekOpt?.();
+      removePageHide?.();
       controller.abort();
       video.removeEventListener("error", handleVideoError);
       if (pollTimer) clearInterval(pollTimer);
@@ -820,6 +985,34 @@ export function VideoPlayer({
           const qList = qualitiesRef.current;
           if (qList) {
             for (const q of qList) writeProgress(q.partId, cur, dur);
+          }
+          const targetItemId = itemIdRef.current;
+          if (targetItemId) {
+            const safeDur = Number.isFinite(dur) && dur > 0 ? dur : 0;
+            const tail = tailThreshold(safeDur);
+            const isCompleted = safeDur > 20 && cur >= safeDur - tail;
+            const pos = isCompleted ? 0 : Math.max(0, Math.floor(cur));
+            if (isCompleted || pos >= RESUME_MIN_S) {
+              onWatchProgressRef.current?.(targetItemId, {
+                partId,
+                positionSec: pos,
+                durationSec: safeDur,
+                completed: isCompleted,
+                watchedAt: Date.now(),
+              });
+              void fetch("/api/watch-progress", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  itemId: targetItemId,
+                  partId,
+                  positionSec: pos,
+                  durationSec: safeDur,
+                  completed: isCompleted,
+                }),
+                keepalive: true,
+              }).catch(() => {});
+            }
           }
         }
       } catch {}
@@ -912,6 +1105,36 @@ export function VideoPlayer({
             />
           ))}
       </video>
+      {skipHud && (
+        <div className="viewer-skip-hud" aria-live="polite">
+          {skipHud}
+        </div>
+      )}
+      {upNextVisible && nextEpisodeTitle && onPlayNextEpisode && (
+        <div className="viewer-upnext" onClick={(e) => e.stopPropagation()}>
+          <div className="viewer-upnext-meta">Up Next</div>
+          <div className="viewer-upnext-title" title={nextEpisodeTitle}>{nextEpisodeTitle}</div>
+          <div className="viewer-upnext-actions">
+            <button
+              type="button"
+              className="btn primary sm"
+              onClick={() => {
+                setUpNextVisible(false);
+                onPlayNextEpisode();
+              }}
+            >
+              Play Next
+            </button>
+            <button
+              type="button"
+              className="btn subtle sm"
+              onClick={() => setUpNextVisible(false)}
+            >
+              Close
+            </button>
+          </div>
+        </div>
+      )}
       {error && (
         <div className="viewer-video-error" onClick={(e) => e.stopPropagation()}>
           <div className="viewer-video-error-card">

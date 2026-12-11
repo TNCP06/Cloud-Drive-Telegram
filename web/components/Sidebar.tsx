@@ -13,6 +13,7 @@ import { SHORTCUTS, withShortcut } from "@/lib/shortcuts";
 export interface Counts {
   all: number;
   recent: number;
+  watched: number;
   starred: number;
   trash: number;
   tags: Record<number, number>;
@@ -28,6 +29,7 @@ export interface Storage {
 const NAVS = [
   { id: "all", icon: "all", label: "All files" },
   { id: "recent", icon: "recent", label: "Recent" },
+  { id: "watched", icon: "watched", label: "Recent Watch" },
   { id: "starred", icon: "star", label: "Favorites" },
   { id: "trash", icon: "trash", label: "Trash" },
 ] as const;
@@ -35,6 +37,7 @@ const NAVS = [
 const NAV_SHORTCUTS: Record<string, typeof SHORTCUTS[keyof typeof SHORTCUTS]> = {
   all: SHORTCUTS.navAll,
   recent: SHORTCUTS.navRecent,
+  watched: SHORTCUTS.navWatched,
   starred: SHORTCUTS.navFavorites,
   trash: SHORTCUTS.navTrash,
 };

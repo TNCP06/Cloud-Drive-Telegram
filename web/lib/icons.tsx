@@ -4,6 +4,7 @@ import type { CSSProperties } from "react";
 const PATHS: Record<string, string> = {
   all: '<path d="M3 6h18M3 12h18M3 18h12"/>',
   recent: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+  watched: '<path d="M3.5 12a8.5 8.5 0 1 0 2.5-6L3.5 8.5"/><path d="M3.5 3.8v4.7h4.7"/><path d="M10.5 9.2l4.5 2.8-4.5 2.8z" fill="currentColor" stroke="none"/>',
   star: '<path d="M12 3.6l2.6 5.3 5.8.85-4.2 4.1 1 5.78L12 17.9l-5.2 2.73 1-5.78-4.2-4.1 5.8-.85z"/>',
   trash:
     '<path d="M4 7h16M9.5 7V5.2c0-.66.54-1.2 1.2-1.2h2.6c.66 0 1.2.54 1.2 1.2V7M6.5 7l.8 12.1c.05.74.66 1.3 1.4 1.3h6.6c.74 0 1.35-.56 1.4-1.3L18 7"/>',

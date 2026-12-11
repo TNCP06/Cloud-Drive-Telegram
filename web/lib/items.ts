@@ -42,6 +42,8 @@ function escapeLike(s: string): string {
 function buildOrderBy(sort = "modified", sortOrder: "asc" | "desc" = "desc"): string {
   const dir = sortOrder === "asc" ? "ASC" : "DESC";
   switch (sort) {
+    case "watched":
+      return `wh.watched_at ${dir} NULLS LAST, i.id ${dir}`;
     case "added":
       return `i.date_added ${dir}, i.id ${dir}`;
     case "name":
@@ -92,6 +94,16 @@ function mapItemRow(r: Record<string, unknown>): DriveFile {
 
   const thumbLen = r.thumb_len != null ? Number(r.thumb_len) : null;
   const thumbSource = r.thumb_source ? String(r.thumb_source).slice(0, 1) : "t";
+  const watch =
+    r.wh_watched_at != null
+      ? {
+          partId: r.wh_part_id != null ? Number(r.wh_part_id) : null,
+          positionSec: Number(r.wh_position_sec ?? 0),
+          durationSec: Number(r.wh_duration_sec ?? 0),
+          completed: Number(r.wh_completed ?? 0) === 1,
+          watchedAt: sqliteToMs(String(r.wh_watched_at)),
+        }
+      : null;
 
   return {
     id,
@@ -115,8 +127,40 @@ function mapItemRow(r: Record<string, unknown>): DriveFile {
     quality,
     qualityLabel,
     folderId,
+    watch,
   };
 }
+
+const ITEM_ENRICH_TAIL = `,
+          item_tags_agg AS (
+            SELECT it.item_id, string_agg(it.tag_id::text, ',') AS tag_ids
+            FROM item_tags it
+            JOIN matched m ON m.id = it.item_id
+            GROUP BY it.item_id
+          ),
+          first_part AS (
+            SELECT DISTINCT ON (p.item_id) p.item_id, p.id AS part_id, p.file_name
+            FROM parts p
+            JOIN matched m ON m.id = p.item_id
+            ORDER BY p.item_id, p.channel_msg_id ASC
+          ),
+          cover_thumb AS (
+            SELECT DISTINCT ON (p.item_id) p.item_id, t.source, octet_length(t.data) AS tlen
+            FROM parts p
+            JOIN matched m ON m.id = p.item_id
+            JOIN thumbnails t ON t.part_id = p.id
+            ORDER BY p.item_id, p.channel_msg_id ASC
+          )
+          SELECT m.*,
+                 ita.tag_ids,
+                 fp.part_id AS first_part_id,
+                 fp.file_name AS first_file_name,
+                 ct.source AS thumb_source,
+                 ct.tlen AS thumb_len
+          FROM matched m
+          LEFT JOIN item_tags_agg ita ON ita.item_id = m.id
+          LEFT JOIN first_part fp ON fp.item_id = m.id
+          LEFT JOIN cover_thumb ct ON ct.item_id = m.id`;
 
 function computeFolderStats(
   folders: Folder[],
@@ -170,7 +214,7 @@ async function fetchDriveShell(space: DriveSpace): Promise<DriveShell> {
   const priv = space === "private" ? 1 : 0;
   const cutoff = recentCutoffText();
 
-  const [foldersRs, folderCountsRs, countsRs, tagsRs, untaggedRs] = await Promise.all([
+  const [foldersRs, folderCountsRs, countsRs, tagsRs, untaggedRs, watchedCountRs, continueRs] = await Promise.all([
     db.execute({
       sql: "SELECT id, name, parent_id, created_at, updated_at, deleted_at FROM folders WHERE is_private = ? ORDER BY lower(name)",
       args: [priv],
@@ -207,6 +251,29 @@ async function fetchDriveShell(space: DriveSpace): Promise<DriveShell> {
             FROM items i
             WHERE i.is_private = ? AND i.deleted_at IS NULL
               AND NOT EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id = i.id)`,
+      args: [priv],
+    }),
+    db.execute({
+      sql: `SELECT COUNT(*)::int AS watched_count
+            FROM watch_history wh
+            JOIN items i ON i.id = wh.item_id
+            WHERE i.is_private = ? AND i.deleted_at IS NULL`,
+      args: [priv],
+    }),
+    db.execute({
+      sql: `WITH matched AS (
+              SELECT i.id, i.slug, i.title, i.kind, i.total_parts, i.total_size,
+                     i.is_favorite, i.date_added, i.updated_at, i.deleted_at, i.folder_id,
+                     wh.part_id AS wh_part_id, wh.position_sec AS wh_position_sec,
+                     wh.duration_sec AS wh_duration_sec, wh.completed AS wh_completed,
+                     wh.watched_at AS wh_watched_at
+              FROM watch_history wh
+              JOIN items i ON i.id = wh.item_id
+              WHERE i.is_private = ? AND i.deleted_at IS NULL
+              ORDER BY wh.watched_at DESC, i.id DESC
+              LIMIT 10
+            )${ITEM_ENRICH_TAIL}
+            ORDER BY m.wh_watched_at DESC, m.id DESC`,
       args: [priv],
     }),
   ]);
@@ -249,6 +316,7 @@ async function fetchDriveShell(space: DriveSpace): Promise<DriveShell> {
   const counts: DriveCounts = {
     all: Number(cr.all_count ?? 0),
     recent: Number(cr.recent_count ?? 0),
+    watched: Number(watchedCountRs.rows[0]?.watched_count ?? 0),
     starred: Number(cr.starred_count ?? 0),
     trash: Number(cr.trash_count ?? 0),
     tags: tagCounts,
@@ -264,6 +332,7 @@ async function fetchDriveShell(space: DriveSpace): Promise<DriveShell> {
       untaggedBytes: Number(untaggedRs.rows[0]?.untagged_bytes ?? 0),
       tagBytes,
     },
+    continueWatching: continueRs.rows.map(mapItemRow),
   };
 }
 
@@ -311,6 +380,8 @@ async function fetchDriveViewItems(opts: Required<DriveQueryOptions>): Promise<D
     } else if (view === "recent") {
       whereParts.push("i.updated_at > ?");
       args.push(recentCutoffText());
+    } else if (view === "watched") {
+      // Inner JOIN watch_history wh includes watched items across all folders.
     } else if (view === "tag") {
       if (tagId === null) {
         return { files: [], hasMore: false, totalCount: 0, scopeKey };
@@ -333,45 +404,24 @@ async function fetchDriveViewItems(opts: Required<DriveQueryOptions>): Promise<D
 
   const whereSql = whereParts.join(" AND ");
   const orderSql = buildOrderBy(sort, sortOrder);
+  const whJoin =
+    view === "watched"
+      ? "JOIN watch_history wh ON wh.item_id = i.id"
+      : "LEFT JOIN watch_history wh ON wh.item_id = i.id";
 
   const rs = await db.execute({
     sql: `WITH matched AS (
             SELECT i.id, i.slug, i.title, i.kind, i.total_parts, i.total_size,
-                   i.is_favorite, i.date_added, i.updated_at, i.deleted_at, i.folder_id
+                   i.is_favorite, i.date_added, i.updated_at, i.deleted_at, i.folder_id,
+                   wh.part_id AS wh_part_id, wh.position_sec AS wh_position_sec,
+                   wh.duration_sec AS wh_duration_sec, wh.completed AS wh_completed,
+                   wh.watched_at AS wh_watched_at
             FROM items i
+            ${whJoin}
             WHERE ${whereSql}
             ORDER BY ${orderSql}
             LIMIT ? OFFSET ?
-          ),
-          item_tags_agg AS (
-            SELECT it.item_id, string_agg(it.tag_id::text, ',') AS tag_ids
-            FROM item_tags it
-            JOIN matched m ON m.id = it.item_id
-            GROUP BY it.item_id
-          ),
-          first_part AS (
-            SELECT DISTINCT ON (p.item_id) p.item_id, p.id AS part_id, p.file_name
-            FROM parts p
-            JOIN matched m ON m.id = p.item_id
-            ORDER BY p.item_id, p.channel_msg_id ASC
-          ),
-          cover_thumb AS (
-            SELECT DISTINCT ON (p.item_id) p.item_id, t.source, octet_length(t.data) AS tlen
-            FROM parts p
-            JOIN matched m ON m.id = p.item_id
-            JOIN thumbnails t ON t.part_id = p.id
-            ORDER BY p.item_id, p.channel_msg_id ASC
-          )
-          SELECT m.*,
-                 ita.tag_ids,
-                 fp.part_id AS first_part_id,
-                 fp.file_name AS first_file_name,
-                 ct.source AS thumb_source,
-                 ct.tlen AS thumb_len
-          FROM matched m
-          LEFT JOIN item_tags_agg ita ON ita.item_id = m.id
-          LEFT JOIN first_part fp ON fp.item_id = m.id
-          LEFT JOIN cover_thumb ct ON ct.item_id = m.id`,
+          )${ITEM_ENRICH_TAIL}`,
     args: [...args, limit + 1, offset],
   });
 
@@ -382,7 +432,9 @@ async function fetchDriveViewItems(opts: Required<DriveQueryOptions>): Promise<D
   let totalCount = offset + files.length;
   if (hasMore) {
     const cntRs = await db.execute({
-      sql: `SELECT COUNT(*)::int AS total FROM items i WHERE ${whereSql}`,
+      sql: `SELECT COUNT(*)::int AS total FROM items i ${
+        view === "watched" ? "JOIN watch_history wh ON wh.item_id = i.id" : ""
+      } WHERE ${whereSql}`,
       args,
     });
     totalCount = Number(cntRs.rows[0]?.total ?? totalCount);
@@ -404,40 +456,15 @@ export async function getDriveItemById(
   const rs = await db.execute({
     sql: `WITH matched AS (
             SELECT i.id, i.slug, i.title, i.kind, i.total_parts, i.total_size,
-                   i.is_favorite, i.date_added, i.updated_at, i.deleted_at, i.folder_id
+                   i.is_favorite, i.date_added, i.updated_at, i.deleted_at, i.folder_id,
+                   wh.part_id AS wh_part_id, wh.position_sec AS wh_position_sec,
+                   wh.duration_sec AS wh_duration_sec, wh.completed AS wh_completed,
+                   wh.watched_at AS wh_watched_at
             FROM items i
+            LEFT JOIN watch_history wh ON wh.item_id = i.id
             WHERE i.id = ? AND i.is_private = ?
             LIMIT 1
-          ),
-          item_tags_agg AS (
-            SELECT it.item_id, string_agg(it.tag_id::text, ',') AS tag_ids
-            FROM item_tags it
-            JOIN matched m ON m.id = it.item_id
-            GROUP BY it.item_id
-          ),
-          first_part AS (
-            SELECT DISTINCT ON (p.item_id) p.item_id, p.id AS part_id, p.file_name
-            FROM parts p
-            JOIN matched m ON m.id = p.item_id
-            ORDER BY p.item_id, p.channel_msg_id ASC
-          ),
-          cover_thumb AS (
-            SELECT DISTINCT ON (p.item_id) p.item_id, t.source, octet_length(t.data) AS tlen
-            FROM parts p
-            JOIN matched m ON m.id = p.item_id
-            JOIN thumbnails t ON t.part_id = p.id
-            ORDER BY p.item_id, p.channel_msg_id ASC
-          )
-          SELECT m.*,
-                 ita.tag_ids,
-                 fp.part_id AS first_part_id,
-                 fp.file_name AS first_file_name,
-                 ct.source AS thumb_source,
-                 ct.tlen AS thumb_len
-          FROM matched m
-          LEFT JOIN item_tags_agg ita ON ita.item_id = m.id
-          LEFT JOIN first_part fp ON fp.item_id = m.id
-          LEFT JOIN cover_thumb ct ON ct.item_id = m.id`,
+          )${ITEM_ENRICH_TAIL}`,
     args: [itemId, priv],
   });
   if (!rs.rows.length) return null;

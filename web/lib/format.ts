@@ -74,3 +74,13 @@ export function trashDaysLeft(deletedAtMs: number): number {
   const purge = deletedAtMs + 7 * 86400000;
   return Math.max(0, Math.ceil((purge - Date.now()) / 86400000));
 }
+
+/** Format seconds into m:ss or h:mm:ss for playback badges. */
+export function fmtDuration(seconds: number): string {
+  const s = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
+  return h > 0 ? `${h}:${pad(m)}:${pad(sec)}` : `${m}:${pad(sec)}`;
+}

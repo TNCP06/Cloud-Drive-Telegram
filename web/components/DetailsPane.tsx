@@ -5,7 +5,7 @@ import { memo, useEffect, useMemo, useState } from "react";
 import { Icon } from "@/lib/icons";
 import { Chip } from "./FileViews";
 import { fileTypeFor, displayName } from "@/lib/fileType";
-import { fmtSize } from "@/lib/format";
+import { fmtSize, fmtDuration } from "@/lib/format";
 import type { DriveFile, Folder, Tag } from "@/lib/types";
 import type { FolderStat } from "./DriveApp";
 
@@ -156,6 +156,19 @@ function DetailsPaneComponent({
             <Field label="Added">
               <AbsDate ts={item.added} />
             </Field>
+            {item.watch && (
+              <Field label="Watch progress">
+                <span>
+                  {item.watch.completed
+                    ? item.watch.durationSec > 0
+                      ? `Watched · ${fmtDuration(item.watch.durationSec)}`
+                      : "Watched"
+                    : item.watch.durationSec > 0
+                      ? `${fmtDuration(item.watch.positionSec)} / ${fmtDuration(item.watch.durationSec)}`
+                      : fmtDuration(item.watch.positionSec)}
+                </span>
+              </Field>
+            )}
             {(item.starred || item.trashed) && (
               <Field label="Status">
                 {item.trashed ? "In Trash" : "Favorite"}

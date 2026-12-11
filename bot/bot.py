@@ -384,6 +384,7 @@ async def post_init(app: Application):
         # Default commands for regular authorized users
         default_commands = [
             BotCommand("menu", "Show bot main menu & commands"),
+            BotCommand("auto", "Toggle Auto Title & Tags mode (on/off)"),
             BotCommand("start", "Trigger file download / Greet"),
             BotCommand("import", "Import from Telegram link: /import <link>"),
             BotCommand("streamtape", "Download Streamtape video: /streamtape <url>"),
@@ -401,6 +402,7 @@ async def post_init(app: Application):
         # Admin/Owner commands (only visible in chat with OWNER_USER_ID)
         owner_commands = [
             BotCommand("menu", "Show bot main menu & commands"),
+            BotCommand("auto", "Toggle Auto Title & Tags mode (on/off)"),
             BotCommand("start", "Trigger file download / Greet"),
             BotCommand("import", "Import from Telegram link: /import <link>"),
             BotCommand("streamtape", "Download Streamtape video: /streamtape <url>"),
@@ -662,6 +664,7 @@ async def send_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, edi
             await context.bot.send_message(chat_id=message.chat_id, text=text, reply_markup=reply_markup, parse_mode="HTML")
         return
 
+    auto_on = await is_auto_meta_enabled(db, user.id, context.bot_data)
     text = (
         "🤖 <b>Telegram Cloud Drive Bot Menu</b>\n\n"
         "Welcome! Select an option below to interact with the cloud drive:"
@@ -671,6 +674,12 @@ async def send_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, edi
         [
             InlineKeyboardButton("📥 How to Upload", callback_data="menu:upload_guide"),
             InlineKeyboardButton("👤 My Auth Info", callback_data="menu:auth_info")
+        ],
+        [
+            InlineKeyboardButton(
+                f"⚡ Auto Title & Tags: {'ON ✅' if auto_on else 'OFF'}",
+                callback_data="menu:toggle_auto_meta",
+            )
         ],
         [InlineKeyboardButton("☁️ Cloud Drives", callback_data="menu:drives")],
     ]
@@ -697,6 +706,100 @@ async def on_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def _clean_title(title: str) -> str:
     """Caption-safe title: no contract-breaking '|' and bounded length."""
     return (str(title or "").replace("|", "/").strip()[:200]) or "untitled"
+
+
+AUTO_META_ALBUM_DELAY_S = 1.5
+
+
+def _auto_meta_key(user_id: int) -> str:
+    return f"auto_meta:{int(user_id)}"
+
+
+async def is_auto_meta_enabled(db, user_id: int, bot_data: Optional[dict] = None) -> bool:
+    """Return True when the user enabled automatic Title & Tags mode."""
+    if not user_id:
+        return False
+    cache = bot_data.setdefault("auto_meta_cache", {}) if bot_data is not None else None
+    if cache is not None and user_id in cache:
+        return bool(cache[user_id])
+    try:
+        rs = await db.execute(
+            "SELECT value FROM bot_settings WHERE key = ?",
+            [_auto_meta_key(user_id)],
+        )
+        enabled = bool(rs.rows and str(rs.rows[0][0]).strip() == "1")
+    except Exception as e:
+        log.warning("Failed to read auto_meta setting for user %s: %s", user_id, e)
+        enabled = False
+    if cache is not None:
+        cache[user_id] = enabled
+    return enabled
+
+
+async def set_auto_meta_enabled(db, user_id: int, enabled: bool, bot_data: Optional[dict] = None) -> bool:
+    """Persist per-user automatic Title & Tags mode in bot_settings."""
+    val = "1" if enabled else "0"
+    await db.execute(
+        "INSERT INTO bot_settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        [_auto_meta_key(user_id), val],
+    )
+    if bot_data is not None:
+        bot_data.setdefault("auto_meta_cache", {})[user_id] = bool(enabled)
+    return bool(enabled)
+
+
+def _format_auto_status_message(enabled: bool, has_pending: bool = False) -> tuple[str, InlineKeyboardMarkup]:
+    state_label = "ON ✅" if enabled else "OFF"
+    desc = (
+        "File, album, atau link yang Anda kirim otomatis menggunakan Title & Tags hasil ekstraksi tanpa prompt."
+        if enabled
+        else "Bot akan menanyakan Title & Tags untuk setiap file/album yang dikirim."
+    )
+    extra = "\n\n📦 Masih ada file tertunda di antrean saat mode sebelumnya." if (enabled and has_pending) else ""
+    text = (
+        f"⚡ <b>Auto Title &amp; Tags: {state_label}</b>\n\n"
+        f"{desc}{extra}"
+    )
+    rows = [[
+        InlineKeyboardButton(
+            f"🔄 Turn {'OFF' if enabled else 'ON'}",
+            callback_data="auto:toggle",
+        )
+    ]]
+    if enabled and has_pending:
+        rows.append([InlineKeyboardButton("⚡ Auto-Finish Pending Queue", callback_data="auto:flush_queue")])
+    rows.append([InlineKeyboardButton("📋 Open Menu", callback_data="menu:main")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def on_auto(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    message = update.message
+    if not message or not user:
+        return
+
+    db = context.bot_data["db"]
+    if not await is_user_authorized(db, user.id):
+        await message.reply_text("⛔ Access denied. Use `/auth <password>` first.")
+        return
+
+    arg = (context.args[0].strip().lower() if context.args else "")
+    if arg in ("on", "1", "true", "enable"):
+        next_val = True
+    elif arg in ("off", "0", "false", "disable"):
+        next_val = False
+    elif not arg:
+        cur = await is_auto_meta_enabled(db, user.id, context.bot_data)
+        next_val = not cur
+    else:
+        await message.reply_text("Usage: <code>/auto</code>, <code>/auto on</code>, or <code>/auto off</code>", parse_mode="HTML")
+        return
+
+    await set_auto_meta_enabled(db, user.id, next_val, context.bot_data)
+    has_pending = bool(context.user_data.get("upload_file") or context.user_data.get("upload_queue"))
+    text, markup = _format_auto_status_message(next_val, has_pending=has_pending)
+    await message.reply_text(text, reply_markup=markup, parse_mode="HTML")
 
 
 # ---------------------------------------------------------------------------
@@ -779,6 +882,261 @@ async def _edit_upload_status(context, chat_id, message_id, text, parse_mode=Non
             await asyncio.sleep(2 ** attempt)
 
 
+def _title_prompt_markup(title_btn_label: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(title_btn_label, callback_data="upload:skip_title")],
+        [InlineKeyboardButton("⚡ Auto This & Turn ON Auto Mode", callback_data="upload:enable_auto")],
+        [InlineKeyboardButton("❌ Cancel", callback_data="upload:cancel")],
+    ])
+
+
+def _merge_album_member(
+    item: dict,
+    message: Message,
+    file_size: int,
+    member_meta: dict,
+    member_has_caption: bool,
+) -> bool:
+    """Append an album member into `item` and return True if auto_title changed."""
+    item["message_ids"].append(message.message_id)
+    item.setdefault("messages", []).append(message)
+    if file_size:
+        item["file_size"] += file_size
+    for t in member_meta.get("tags") or []:
+        if t not in item.setdefault("auto_tags", []):
+            item["auto_tags"].append(t)
+
+    cur_has = item.get("has_caption", False)
+    title_updated = False
+    if member_has_caption:
+        if not cur_has:
+            item["has_caption"] = True
+            item["auto_title"] = member_meta["title"]
+            title_updated = True
+        elif (
+            item.get("auto_title") in (item.get("auto_tags") or [])
+            and member_meta["title"] not in (item.get("auto_tags") or [])
+        ):
+            item["auto_title"] = member_meta["title"]
+            title_updated = True
+    return title_updated
+
+
+async def _execute_bot_upload(
+    context: ContextTypes.DEFAULT_TYPE,
+    db,
+    upload_file: dict,
+    *,
+    auto_mode: bool = False,
+) -> None:
+    """Copy/queue a single file or album to Telegram storage and index it."""
+    raw_title = upload_file.get("title") or upload_file.get("auto_title")
+    title = _clean_title(raw_title) if raw_title else None
+    tags = upload_file.get("tags")
+    if tags is None:
+        tags = upload_file.get("auto_tags") or []
+    tags_str = ", ".join(tags)
+
+    chat_id = upload_file["chat_id"]
+    message_ids = upload_file["message_ids"]
+    orig_msg_id = message_ids[0] if message_ids else None
+    src_messages = upload_file.get("messages") or []
+    kind = upload_file.get("kind", "media")
+    total_parts = len(message_ids)
+
+    if upload_file.get("is_link_import"):
+        raw_link = upload_file["raw_link"]
+        target_chat = upload_file["target_chat"]
+        target_msg_id = upload_file["target_msg_id"]
+        comment_id = upload_file.get("comment_id")
+        import_job_id = upload_file.get("import_job_id")
+        src_desc = f"{target_chat} / {target_msg_id}" + (f" · comment {comment_id}" if comment_id else "")
+        status_msg_id = upload_file.get("status_message_id")
+        header = "⚡ <b>Auto Import Queued</b>" if auto_mode else "📥 <b>Telegram Import Queued</b>"
+        queued_text = (
+            f"{header}\n"
+            f"• Title: <b>{html.escape(title or '(otomatis dari pesan sumber)')}</b>\n"
+            f"• Tags: <code>{html.escape(tags_str if tags_str else 'none')}</code>\n"
+            f"• Source: <code>{src_desc}</code>\n"
+            f"• Status: <i>Menunggu worker…</i>"
+        )
+        if status_msg_id:
+            await _edit_upload_status(context, chat_id, status_msg_id, queued_text, parse_mode="HTML")
+        else:
+            status_msg = await context.bot.send_message(
+                chat_id=chat_id,
+                text=queued_text,
+                parse_mode="HTML",
+                reply_to_message_id=orig_msg_id,
+                allow_sending_without_reply=True,
+            )
+            status_msg_id = status_msg.message_id
+        try:
+            if import_job_id:
+                await db.execute(
+                    "UPDATE tg_import_jobs SET status='queued', message_id=?, reply_to_msg_id=?, title=?, tags=?, updated_at=now_text() WHERE id=?",
+                    [status_msg_id, orig_msg_id, title, tags_str, import_job_id],
+                )
+            else:
+                await db.execute(
+                    "INSERT INTO tg_import_jobs (link, target_chat, target_msg_id, comment_id, chat_id, message_id, reply_to_msg_id, title, tags, status) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')",
+                    [raw_link, target_chat, target_msg_id, comment_id, chat_id, status_msg_id, orig_msg_id, title, tags_str],
+                )
+            log.info("Queued tg_import job: %s / %s (Title: %s, auto=%s)", target_chat, target_msg_id, title, auto_mode)
+        except Exception as e:
+            log.exception("Failed to insert tg_import_job")
+            await _edit_upload_status(context, chat_id, status_msg_id, f"❌ Database error: {e}")
+        finally:
+            await _delete_messages(context, chat_id, upload_file.get("flow_msg_ids"), keep_id=status_msg_id)
+        return
+
+    title = title or "untitled"
+    status_msg_id = upload_file.get("status_message_id")
+    copy_lock = context.bot_data.setdefault("copy_lock", asyncio.Lock())
+    try:
+        if status_msg_id:
+            await _edit_upload_status(
+                context, chat_id, status_msg_id, "📤 Copying files to storage channel..."
+            )
+        else:
+            status_msg = await context.bot.send_message(
+                chat_id=chat_id,
+                text="📤 Copying files to storage channel...",
+                reply_to_message_id=orig_msg_id,
+                allow_sending_without_reply=True,
+            )
+            status_msg_id = status_msg.message_id
+
+        async with copy_lock:
+            if total_parts == 1:
+                caption = f"{title} | 1/1 | {tags_str}"
+                copied_msg = await context.bot.copy_message(
+                    chat_id=STORAGE_CHANNEL_ID,
+                    from_chat_id=chat_id,
+                    message_id=message_ids[0],
+                    caption=caption,
+                )
+                try:
+                    cid = copied_msg.message_id
+                    slug = f"{slugify(title)}-{cid}" if kind == "media" else slugify(title)
+                    await index_bot_copy(
+                        context, db, cid, title=title, tags=tags,
+                        part_number=1, total=1, kind=kind, slug=slug,
+                        set_title=True, source_message=(src_messages[0] if src_messages else None),
+                    )
+                except Exception:  # noqa: BLE001
+                    log.exception("Inline index failed for single bot upload")
+            else:
+                for idx, mid in enumerate(message_ids):
+                    src = src_messages[idx] if idx < len(src_messages) else None
+                    per_caption = f"{title} | 1/1 | {tags_str}"
+                    try:
+                        copied_msg = await context.bot.copy_message(
+                            chat_id=STORAGE_CHANNEL_ID,
+                            from_chat_id=chat_id,
+                            message_id=mid,
+                            caption=per_caption,
+                        )
+                    except Exception:  # noqa: BLE001 — one bad member shouldn't sink the rest
+                        log.exception("Failed to copy album member msg %s to channel", mid)
+                        continue
+                    try:
+                        cid = copied_msg.message_id
+                        slug = f"{slugify(title)}-{cid}"
+                        await index_bot_copy(
+                            context, db, cid, title=title, tags=tags,
+                            part_number=1, total=1, kind="media", slug=slug,
+                            set_title=True, source_message=src,
+                        )
+                    except Exception:  # noqa: BLE001
+                        log.exception("Inline index failed for album member msg %s", copied_msg.message_id)
+                    if idx + 1 < total_parts:
+                        await asyncio.sleep(0.25)
+
+        if auto_mode:
+            summary_head = (
+                f"⚡ <b>Auto-Saved Album ({total_parts} files)!</b>"
+                if total_parts > 1
+                else "⚡ <b>Auto-Saved!</b>"
+            )
+            summary_text = (
+                f"{summary_head}\n"
+                f"• <b>Title</b>: <code>{html.escape(title)}</code>\n"
+                f"• <b>Tags</b>: <code>{html.escape(tags_str if tags_str else 'none')}</code>"
+            )
+        else:
+            summary_text = (
+                f"🎉 <b>Success!</b>\n\n"
+                f"All {total_parts} file(s) have been successfully uploaded and indexed.\n"
+                f"• <b>Title</b>: <code>{html.escape(title)}</code>\n"
+                f"• <b>Tags</b>: <code>{html.escape(tags_str if tags_str else 'none')}</code>\n\n"
+                f"They are now being indexed and will appear on the website shortly!"
+            )
+
+        await _edit_upload_status(
+            context, chat_id, status_msg_id, summary_text, parse_mode="HTML",
+        )
+    except Exception as e:
+        log.exception("Failed to copy user files to channel")
+        if status_msg_id:
+            detail = (
+                "The Telegram API disconnected, so the copy result is unknown. "
+                "Check the storage channel before retrying to avoid a duplicate."
+                if isinstance(e, NetworkError)
+                else f"Error: {html.escape(str(e))}"
+            )
+            try:
+                await _edit_upload_status(
+                    context, chat_id, status_msg_id,
+                    f"❌ <b>Copy did not complete normally.</b>\n{detail}",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                log.exception("Failed to update upload status after copy error")
+    finally:
+        await _delete_messages(
+            context, chat_id, upload_file.get("flow_msg_ids"), keep_id=status_msg_id
+        )
+
+
+async def _flush_auto_album(
+    context: ContextTypes.DEFAULT_TYPE,
+    album_key: tuple[int, str],
+    delay: Optional[float] = None,
+) -> None:
+    """Wait briefly for remaining album members to arrive, then upload once."""
+    wait_s = AUTO_META_ALBUM_DELAY_S if delay is None else delay
+    try:
+        await asyncio.sleep(wait_s)
+    except asyncio.CancelledError:
+        return
+    auto_albums = context.bot_data.get("auto_albums") or {}
+    album_item = auto_albums.pop(album_key, None)
+    if not album_item:
+        return
+    album_item.pop("_timer_task", None)
+    db = context.bot_data["db"]
+    await _execute_bot_upload(context, db, album_item, auto_mode=True)
+
+
+async def _flush_manual_queue_with_auto(context: ContextTypes.DEFAULT_TYPE, db) -> int:
+    """Auto-complete the active manual upload_file and all items in upload_queue."""
+    items: list[dict] = []
+    active = context.user_data.pop("upload_file", None)
+    context.user_data.pop("upload_state", None)
+    if active:
+        items.append(active)
+    queue = context.user_data.pop("upload_queue", None) or []
+    items.extend(queue)
+    for item in items:
+        item["title"] = item.get("title") or item.get("auto_title")
+        if item.get("tags") is None:
+            item["tags"] = item.get("auto_tags") or []
+        await _execute_bot_upload(context, db, item, auto_mode=True)
+    return len(items)
+
+
 # ---------------------------------------------------------------------------
 # Helper to process next file in the upload queue
 # ---------------------------------------------------------------------------
@@ -809,12 +1167,7 @@ async def process_next_in_queue(update: Update, context: ContextTypes.DEFAULT_TY
             btn_title = btn_title[:37] + "..."
 
         link = f"{web_url}/upload-bot?msg_id={msg_id}&chat_id={chat_id}"
-
-        keyboard = [
-            [InlineKeyboardButton(f"✨ Use Auto Title: {btn_title}", callback_data="upload:skip_title")],
-            [InlineKeyboardButton("❌ Cancel", callback_data="upload:cancel")]
-        ]
-        reply_markup = InlineKeyboardMarkup(keyboard)
+        reply_markup = _title_prompt_markup(f"✨ Use Auto Title: {btn_title}")
 
         num_files = len(next_file["message_ids"])
         files_info = f"• Total Files: <code>{num_files}</code>\n" if num_files > 1 else f"• File Name: <code>{html.escape(file_name or 'Photo/Media')}</code>\n"
@@ -913,10 +1266,14 @@ async def on_private_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     file_name, file_size = get_file_meta(message)
     auto_meta, auto_has_caption = derive_media_meta(message)
+    auto_on = await is_auto_meta_enabled(db, user.id, context.bot_data)
+    album_key = (message.chat_id, str(message.media_group_id)) if message.media_group_id else None
+    auto_albums = context.bot_data.setdefault("auto_albums", {}) if album_key else None
+    existing_auto_album = auto_albums.get(album_key) if (auto_on and album_key and auto_albums is not None) else None
 
     # If the file lacks an explicit caption, check if it was forwarded from a channel
     # (e.g. a video member of an album where only post 1 held the caption)
-    if not auto_has_caption:
+    if not auto_has_caption and not (existing_auto_album and existing_auto_album.get("has_caption")):
         origin = getattr(message, "forward_origin", None)
         origin_chat = None
         origin_msg_id = None
@@ -994,43 +1351,69 @@ async def on_private_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     active_upload = context.user_data.get("upload_file")
+    belongs_to_manual_album = bool(
+        active_upload and message.media_group_id and active_upload.get("media_group_id") == message.media_group_id
+    )
+    belongs_to_queued_album = bool(
+        message.media_group_id
+        and any(it.get("media_group_id") == message.media_group_id for it in context.user_data.get("upload_queue", []))
+    )
+
+    if auto_on and not belongs_to_manual_album and not belongs_to_queued_album:
+        if album_key and auto_albums is not None:
+            buf = auto_albums.get(album_key)
+            if buf:
+                old_timer = buf.pop("_timer_task", None)
+                if old_timer and not old_timer.done():
+                    old_timer.cancel()
+                _merge_album_member(buf, message, file_size, auto_meta, auto_has_caption)
+            else:
+                buf = {
+                    "message_ids": [message.message_id],
+                    "messages": [message],
+                    "media_group_id": message.media_group_id,
+                    "chat_id": message.chat_id,
+                    "kind": kind,
+                    "file_name": file_name,
+                    "file_size": file_size,
+                    "auto_title": auto_meta["title"],
+                    "auto_tags": auto_meta["tags"],
+                    "has_caption": auto_has_caption,
+                }
+                auto_albums[album_key] = buf
+            buf["_timer_task"] = asyncio.create_task(_flush_auto_album(context, album_key))
+            return
+
+        single_item = {
+            "message_ids": [message.message_id],
+            "messages": [message],
+            "media_group_id": None,
+            "chat_id": message.chat_id,
+            "kind": kind,
+            "file_name": file_name,
+            "file_size": file_size,
+            "auto_title": auto_meta["title"],
+            "auto_tags": auto_meta["tags"],
+            "has_caption": auto_has_caption,
+        }
+        await _execute_bot_upload(context, db, single_item, auto_mode=True)
+        return
+
     if active_upload:
         # Check if this belongs to the active upload flow (same media group)
         if message.media_group_id and active_upload.get("media_group_id") == message.media_group_id:
-            active_upload["message_ids"].append(message.message_id)
-            active_upload.setdefault("messages", []).append(message)
-            if file_size:
-                active_upload["file_size"] += file_size
-            member_meta, member_has_caption = derive_media_meta(message)
-            for t in member_meta.get("tags") or []:
-                if t not in active_upload.setdefault("auto_tags", []):
-                    active_upload["auto_tags"].append(t)
-
-            cur_has_caption = active_upload.get("has_caption", False)
-            title_updated = False
-            if member_has_caption:
-                if not cur_has_caption:
-                    active_upload["has_caption"] = True
-                    active_upload["auto_title"] = member_meta["title"]
-                    title_updated = True
-                elif active_upload["auto_title"] in (active_upload.get("auto_tags") or []) and member_meta["title"] not in (active_upload.get("auto_tags") or []):
-                    active_upload["auto_title"] = member_meta["title"]
-                    title_updated = True
+            title_updated = _merge_album_member(active_upload, message, file_size, auto_meta, auto_has_caption)
 
             prompt_ids = active_upload.get("flow_msg_ids") or []
             if prompt_ids and context.user_data.get("upload_state") == "WAITING_TITLE" and title_updated:
                 btn_title = active_upload["auto_title"]
                 if len(btn_title) > 40:
                     btn_title = btn_title[:37] + "..."
-                keyboard = [
-                    [InlineKeyboardButton(f"✨ Use Auto Title: {btn_title}", callback_data="upload:skip_title")],
-                    [InlineKeyboardButton("❌ Cancel", callback_data="upload:cancel")]
-                ]
                 try:
                     await context.bot.edit_message_reply_markup(
                         chat_id=message.chat_id,
                         message_id=prompt_ids[0],
-                        reply_markup=InlineKeyboardMarkup(keyboard),
+                        reply_markup=_title_prompt_markup(f"✨ Use Auto Title: {btn_title}"),
                     )
                 except Exception:
                     pass
@@ -1043,23 +1426,7 @@ async def on_private_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if message.media_group_id:
             for item in context.user_data["upload_queue"]:
                 if item.get("media_group_id") == message.media_group_id:
-                    item["message_ids"].append(message.message_id)
-                    item.setdefault("messages", []).append(message)
-                    if file_size:
-                        item["file_size"] += file_size
-
-                    member_meta, member_has_caption = derive_media_meta(message)
-                    for t in member_meta.get("tags") or []:
-                        if t not in item.setdefault("auto_tags", []):
-                            item["auto_tags"].append(t)
-
-                    cur_has = item.get("has_caption", False)
-                    if member_has_caption:
-                        if not cur_has:
-                            item["has_caption"] = True
-                            item["auto_title"] = member_meta["title"]
-                        elif item["auto_title"] in (item.get("auto_tags") or []) and member_meta["title"] not in (item.get("auto_tags") or []):
-                            item["auto_title"] = member_meta["title"]
+                    _merge_album_member(item, message, file_size, auto_meta, auto_has_caption)
                     return
 
         # Otherwise, add it as a new item in the queue
@@ -1117,11 +1484,7 @@ async def on_private_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
         link = f"{web_url}/upload-bot?msg_id={msg_id}&chat_id={chat_id}"
 
         # Inline Keyboard for Title selection
-        keyboard = [
-            [InlineKeyboardButton(f"✨ Use Auto Title: {btn_title}", callback_data="upload:skip_title")],
-            [InlineKeyboardButton("❌ Cancel", callback_data="upload:cancel")]
-        ]
-        reply_markup = InlineKeyboardMarkup(keyboard)
+        reply_markup = _title_prompt_markup(f"✨ Use Auto Title: {btn_title}")
 
         # Detect if the file was forwarded or copied from another message
         is_forward = bool(getattr(message, "forward_origin", None) or getattr(message, "forward_date", None))
@@ -1166,6 +1529,7 @@ async def prompt_for_tags(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         keyboard = [
             [InlineKeyboardButton(tags_btn_label, callback_data="upload:skip_tags")],
+            [InlineKeyboardButton("⚡ Auto This & Turn ON Auto Mode", callback_data="upload:enable_auto")],
             [InlineKeyboardButton("❌ Cancel", callback_data="upload:cancel")]
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
@@ -1199,163 +1563,31 @@ async def finish_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not upload_file:
         return
 
-    title = upload_file.get("title") or upload_file.get("auto_title")
-    tags = upload_file.get("tags") or upload_file.get("auto_tags") or []
-    tags_str = ", ".join(tags)
-
-    chat_id = upload_file["chat_id"]
-    message_ids = upload_file["message_ids"]
-    orig_msg_id = message_ids[0] if message_ids else None
-    src_messages = upload_file.get("messages") or []
-    kind = upload_file.get("kind", "media")
     db = context.bot_data["db"]
-    total_parts = len(message_ids)
-
-    if upload_file.get("is_link_import"):
-        raw_link = upload_file["raw_link"]
-        target_chat = upload_file["target_chat"]
-        target_msg_id = upload_file["target_msg_id"]
-        comment_id = upload_file.get("comment_id")
-        import_job_id = upload_file.get("import_job_id")
-        src_desc = f"{target_chat} / {target_msg_id}" + (f" · comment {comment_id}" if comment_id else "")
-
-        status_msg = await context.bot.send_message(
-            chat_id=chat_id,
-            text=f"📥 <b>Telegram Import Queued</b>\n"
-                 f"• Title: <b>{html.escape(title or '(otomatis dari pesan sumber)')}</b>\n"
-                 f"• Tags: <code>{html.escape(tags_str if tags_str else 'none')}</code>\n"
-                 f"• Source: <code>{src_desc}</code>\n"
-                 f"• Status: <i>Menunggu worker…</i>",
-            parse_mode="HTML",
-            reply_to_message_id=orig_msg_id,
-            allow_sending_without_reply=True,
-        )
-        try:
-            if import_job_id:
-                await db.execute(
-                    "UPDATE tg_import_jobs SET status='queued', message_id=?, reply_to_msg_id=?, title=?, tags=?, updated_at=now_text() WHERE id=?",
-                    [status_msg.message_id, orig_msg_id, title, tags_str, import_job_id],
-                )
-            else:
-                await db.execute(
-                    "INSERT INTO tg_import_jobs (link, target_chat, target_msg_id, comment_id, chat_id, message_id, reply_to_msg_id, title, tags, status) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')",
-                    [raw_link, target_chat, target_msg_id, comment_id, chat_id, status_msg.message_id, orig_msg_id, title, tags_str],
-                )
-            log.info("Queued tg_import job via questionnaire: %s / %s (Title: %s)", target_chat, target_msg_id, title)
-        except Exception as e:
-            log.exception("Failed to insert tg_import_job from questionnaire")
-            await status_msg.edit_text(f"❌ Database error: {e}")
-        finally:
-            await _delete_messages(context, chat_id, upload_file.get("flow_msg_ids"))
-            await process_next_in_queue(update, context)
-        return
-
-    status_msg_id = upload_file.get("status_message_id")
     try:
-        if status_msg_id:
-            await _edit_upload_status(
-                context, chat_id, status_msg_id, "📤 Copying files to storage channel...")
-        else:
-            status_msg = await context.bot.send_message(
-                chat_id=chat_id,
-                text="📤 Copying files to storage channel...",
-                reply_to_message_id=orig_msg_id,
-                allow_sending_without_reply=True,
-            )
-            status_msg_id = status_msg.message_id
-
-        if total_parts == 1:
-            caption = f"{title} | 1/1 | {tags_str}"
-            copied_msg = await context.bot.copy_message(
-                chat_id=STORAGE_CHANNEL_ID,
-                from_chat_id=chat_id,
-                message_id=message_ids[0],
-                caption=caption
-            )
-            # Index inline: the bot's own channel post yields no channel_post update.
-            try:
-                cid = copied_msg.message_id
-                slug = f"{slugify(title)}-{cid}" if kind == "media" else slugify(title)
-                await index_bot_copy(
-                    context, db, cid, title=title, tags=tags,
-                    part_number=1, total=1, kind=kind, slug=slug,
-                    set_title=True, source_message=(src_messages[0] if src_messages else None),
-                )
-            except Exception:  # noqa: BLE001
-                log.exception("Inline index failed for single bot upload")
-        else:
-            # Albums are NOT grouped into one item anymore — copy & index each file as its OWN
-            # single-part (1/1) media item, all sharing the one Title/Tags the user supplied for
-            # the batch. Each is copied individually (with its own contract caption) so it stays
-            # ungrouped in the channel too, exactly matching how it's indexed.
-            for idx, mid in enumerate(message_ids):
-                src = src_messages[idx] if idx < len(src_messages) else None
-                per_caption = f"{title} | 1/1 | {tags_str}"
-                try:
-                    copied_msg = await context.bot.copy_message(
-                        chat_id=STORAGE_CHANNEL_ID,
-                        from_chat_id=chat_id,
-                        message_id=mid,
-                        caption=per_caption,
-                    )
-                except Exception:  # noqa: BLE001 — one bad member shouldn't sink the rest
-                    log.exception("Failed to copy album member msg %s to channel", mid)
-                    continue
-                try:
-                    cid = copied_msg.message_id
-                    slug = f"{slugify(title)}-{cid}"
-                    await index_bot_copy(
-                        context, db, cid, title=title, tags=tags,
-                        part_number=1, total=1, kind="media", slug=slug,
-                        set_title=True, source_message=src,
-                    )
-                except Exception:  # noqa: BLE001
-                    log.exception("Inline index failed for album member msg %s", copied_msg.message_id)
-
-        await _edit_upload_status(
-            context, chat_id, status_msg_id,
-            f"🎉 <b>Success!</b>\n\n"
-            f"All {total_parts} file(s) have been successfully uploaded and indexed.\n"
-            f"• <b>Title</b>: <code>{html.escape(title)}</code>\n"
-            f"• <b>Tags</b>: <code>{html.escape(tags_str if tags_str else 'none')}</code>\n\n"
-            f"They are now being indexed and will appear on the website shortly!",
-            parse_mode="HTML",
-        )
-    except Exception as e:
-        log.exception("Failed to copy user files to channel")
-        if status_msg_id:
-            detail = (
-                "The Telegram API disconnected, so the copy result is unknown. "
-                "Check the storage channel before retrying to avoid a duplicate."
-                if isinstance(e, NetworkError)
-                else f"Error: {html.escape(str(e))}"
-            )
-            try:
-                await _edit_upload_status(
-                    context, chat_id, status_msg_id,
-                    f"❌ <b>Copy did not complete normally.</b>\n{detail}",
-                    parse_mode="HTML",
-                )
-            except Exception:
-                log.exception("Failed to update upload status after copy error")
+        await _execute_bot_upload(context, db, upload_file, auto_mode=False)
     finally:
-        # Tidy the chat: drop the Title/Tags questionnaire messages (prompts + the user's typed
-        # replies), keeping the original file(s) and the final status summary above.
-        await _delete_messages(
-            context, chat_id, upload_file.get("flow_msg_ids"), keep_id=status_msg_id)
-        # Check queue
         await process_next_in_queue(update, context)
 
 
 # ---------------------------------------------------------------------------
 # Telegram Message Link Import (/import <link>)
 # ---------------------------------------------------------------------------
-async def start_link_import_flow(message: Message, context: ContextTypes.DEFAULT_TYPE, raw_link: str, target_chat: str, target_msg_id: int, comment_id: Optional[int] = None):
-    """Start interactive Title/Tags questionnaire for a Telegram link (with inspected preview parity)."""
+async def start_link_import_flow(
+    message: Message,
+    context: ContextTypes.DEFAULT_TYPE,
+    raw_link: str,
+    target_chat: str,
+    target_msg_id: int,
+    comment_id: Optional[int] = None,
+    user_id: Optional[int] = None,
+):
+    """Start Title/Tags questionnaire (or queue directly in Auto Mode) for a Telegram link."""
     msg_id = message.message_id
     chat_id = message.chat_id
     db = context.bot_data["db"]
+    uid = user_id or (message.from_user.id if message.from_user else chat_id)
+    auto_on = await is_auto_meta_enabled(db, uid, context.bot_data)
     src_desc = f"{target_chat} / {target_msg_id}" + (f" · comment {comment_id}" if comment_id else "")
 
     prompt = await message.reply_text(
@@ -1407,7 +1639,7 @@ async def start_link_import_flow(message: Message, context: ContextTypes.DEFAULT
     except Exception as e:
         log.warning("Link inspection request error: %s", e)
 
-    context.user_data["upload_file"] = {
+    link_item = {
         "is_link_import": True,
         "import_job_id": import_job_id,
         "raw_link": raw_link,
@@ -1424,6 +1656,12 @@ async def start_link_import_flow(message: Message, context: ContextTypes.DEFAULT
         "auto_tags": auto_tags,
         "flow_msg_ids": [prompt.message_id],
     }
+    if auto_on:
+        link_item["status_message_id"] = prompt.message_id
+        await _execute_bot_upload(context, db, link_item, auto_mode=True)
+        return
+
+    context.user_data["upload_file"] = link_item
     context.user_data["upload_state"] = "WAITING_TITLE"
 
     if auto_title:
@@ -1432,11 +1670,7 @@ async def start_link_import_flow(message: Message, context: ContextTypes.DEFAULT
     else:
         title_btn_label = "✨ Use Auto Title (from source caption)"
 
-    keyboard = [
-        [InlineKeyboardButton(title_btn_label, callback_data="upload:skip_title")],
-        [InlineKeyboardButton("❌ Cancel", callback_data="upload:cancel")]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+    reply_markup = _title_prompt_markup(title_btn_label)
 
     size_line = f"• File Size: <code>{file_size / 1024 / 1024:.2f} MB</code>\n" if file_size else ""
     await prompt.edit_text(
@@ -1479,10 +1713,13 @@ async def on_import(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # If single link with NO title/tags provided, prompt for title & tags interactively
+    # If single link with NO title/tags provided, prompt for title & tags interactively (or auto if enabled)
     if len(targets) == 1 and not title and not tags:
         t = targets[0]
-        await start_link_import_flow(message, context, t["raw_link"], t["target_chat"], t["target_msg_id"], t.get("comment_id"))
+        await start_link_import_flow(
+            message, context, t["raw_link"], t["target_chat"], t["target_msg_id"],
+            t.get("comment_id"), user_id=user.id,
+        )
         return
 
     # Fast Mode / Batch Mode: directly queue
@@ -1572,7 +1809,10 @@ async def on_private_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             targets, title, tags = tg_import.parse_import_command(msg_text)
             if len(targets) == 1 and not title and not tags:
                 t = targets[0]
-                await start_link_import_flow(message, context, t["raw_link"], t["target_chat"], t["target_msg_id"], t.get("comment_id"))
+                await start_link_import_flow(
+                    message, context, t["raw_link"], t["target_chat"], t["target_msg_id"],
+                    t.get("comment_id"), user_id=user.id,
+                )
                 return
             for t in targets:
                 target_chat = t["target_chat"]
@@ -1731,6 +1971,39 @@ async def on_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
         upload_file["tags"] = upload_file["auto_tags"]
         await finish_upload(update, context)
 
+    elif data == "upload:enable_auto":
+        await set_auto_meta_enabled(db, user.id, True, context.bot_data)
+        if not context.user_data.get("upload_file") and not context.user_data.get("upload_queue"):
+            await query.edit_message_text("⚡ <b>Auto Title &amp; Tags: ON ✅</b>", parse_mode="HTML")
+            return
+        count = await _flush_manual_queue_with_auto(context, db)
+        await query.message.reply_text(
+            f"⚡ <b>Auto Title &amp; Tags: ON ✅</b>\n"
+            f"Processed {count} pending upload(s). Subsequent files will auto-save without prompts.\n"
+            f"Use <code>/auto</code> anytime to toggle back OFF.",
+            parse_mode="HTML",
+        )
+
+    elif data == "menu:toggle_auto_meta":
+        cur = await is_auto_meta_enabled(db, user.id, context.bot_data)
+        await set_auto_meta_enabled(db, user.id, not cur, context.bot_data)
+        await send_main_menu(update, context, edit=True)
+
+    elif data == "auto:toggle":
+        cur = await is_auto_meta_enabled(db, user.id, context.bot_data)
+        next_val = not cur
+        await set_auto_meta_enabled(db, user.id, next_val, context.bot_data)
+        has_pending = bool(context.user_data.get("upload_file") or context.user_data.get("upload_queue"))
+        text, markup = _format_auto_status_message(next_val, has_pending=has_pending)
+        await query.edit_message_text(text, reply_markup=markup, parse_mode="HTML")
+
+    elif data == "auto:flush_queue":
+        if not context.user_data.get("upload_file") and not context.user_data.get("upload_queue"):
+            await query.edit_message_text("✅ No pending uploads in queue.")
+            return
+        count = await _flush_manual_queue_with_auto(context, db)
+        await query.edit_message_text(f"⚡ Auto-processed {count} pending upload(s).", parse_mode="HTML")
+
     elif data == "menu:main":
         await send_main_menu(update, context, edit=True)
 
@@ -1739,7 +2012,8 @@ async def on_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "📥 <b>How to Upload & Import Files:</b>\n\n"
             "<b>Option A — Direct Drop / Forward:</b>\n"
             "1. Send or <b>forward</b> any file (video, photo, document, animation) directly to this chat.\n"
-            "2. Set Title & Tags when prompted (or skip).\n\n"
+            "2. Set Title & Tags when prompted (or skip).\n"
+            "3. Tip: Toggle <code>/auto</code> ON to automatically use extracted Title &amp; Tags without prompts.\n\n"
             "<b>Option B — Telegram Message Link Import (Protected Channels):</b>\n"
             "1. Copy message link from any public or private channel.\n"
             "2. Send <code>/import &lt;link&gt;</code> or paste the link directly into this chat.\n"
@@ -1966,6 +2240,7 @@ def main():
 
     # Command handlers
     app.add_handler(CommandHandler("start", on_start))
+    app.add_handler(CommandHandler("auto", on_auto))
     app.add_handler(CommandHandler("auth", on_auth))
     app.add_handler(CommandHandler("import", on_import))
     app.add_handler(CommandHandler("save", on_import))

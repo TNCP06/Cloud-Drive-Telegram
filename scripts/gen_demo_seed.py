@@ -663,6 +663,9 @@ def emit(d: Drive) -> str:
     ins("thumbnails", "part_id,mime,data", d.thumbs)
     rows += queue_sql()
     rows.append("INSERT INTO bot_settings (key,value) VALUES ('web_url','https://demo.local');")
+    rows.append("INSERT INTO watch_history (item_id,part_id,position_sec,duration_sec,completed,watched_at) VALUES (7,7,18,30,0,'2026-07-20 09:20:00');")
+    rows.append("INSERT INTO watch_history (item_id,part_id,position_sec,duration_sec,completed,watched_at) VALUES (6,6,0,30,1,'2026-07-19 21:40:00');")
+    rows.append("INSERT INTO watch_history (item_id,part_id,position_sec,duration_sec,completed,watched_at) VALUES (1,1,11,30,0,'2026-07-18 14:15:00');")
 
     # Explicit ids above leave every IDENTITY sequence at 1 - without this, the first
     # rename/upload/new-folder in the demo collides with a seeded row.

@@ -1,8 +1,16 @@
 // Data model used by the UI (shaped from Turso → mirrors the design model).
 
 export type Kind = "archive" | "media";
-export type DriveView = "all" | "recent" | "starred" | "trash" | "tag";
+export type DriveView = "all" | "recent" | "watched" | "starred" | "trash" | "tag";
 export type DriveSpace = "main" | "private";
+
+export interface WatchProgress {
+  partId: number | null;
+  positionSec: number;
+  durationSec: number;
+  completed: boolean;
+  watchedAt: number;
+}
 
 export interface FolderStat {
   items: number;
@@ -14,6 +22,7 @@ export interface FolderStat {
 export interface DriveCounts {
   all: number;
   recent: number;
+  watched: number;
   starred: number;
   trash: number;
   tags: Record<number, number>;
@@ -31,6 +40,7 @@ export interface DriveShell {
   tags: Tag[];
   counts: DriveCounts;
   storage: DriveStorageSummary;
+  continueWatching: DriveFile[];
 }
 
 export interface DriveScopeResponse {
@@ -89,6 +99,7 @@ export interface DriveFile {
   quality?: number | null; // vertical resolution, e.g. 1080, 720 (media only)
   qualityLabel?: string | null; // e.g. "1080p", "720p"
   variants?: DriveFile[];  // sibling quality variants when collapsed
+  watch?: WatchProgress | null;
 }
 
 export type UploadStatus = "queued" | "pending" | "running" | "done" | "error" | "canceled";

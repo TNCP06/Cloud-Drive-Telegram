@@ -285,6 +285,13 @@ export const SHORTCUTS = {
     desc: "Navigate to Recent files",
     category: "nav",
   },
+  navWatched: {
+    id: "navWatched",
+    key: "Shift+Alt+W",
+    label: "Shift+Alt+W",
+    desc: "Navigate to Recent Watch",
+    category: "nav",
+  },
   navFavorites: {
     id: "navFavorites",
     key: "Shift+Alt+F",
@@ -344,6 +351,13 @@ export const SHORTCUTS = {
     desc: "Open subtitle manager",
     category: "media",
   },
+  viewerSkipIntro: {
+    id: "viewerSkipIntro",
+    key: "s",
+    label: "S",
+    desc: "Skip forward 83s (opening / intro)",
+    category: "media",
+  },
 } as const satisfies Record<string, ShortcutDef>;
 
 export type ShortcutKey = keyof typeof SHORTCUTS;
@@ -378,7 +392,7 @@ export function getShortcutsGrouped() {
         { key: displayKey(SHORTCUTS.open), desc: SHORTCUTS.open.desc },
         { key: displayKey(SHORTCUTS.back), desc: SHORTCUTS.back.desc },
         { key: displayKey(SHORTCUTS.parentFolder), desc: SHORTCUTS.parentFolder.desc },
-        { key: "Shift+Alt+A / R / F / T", desc: "Navigate views: All files, Recent, Favorites, Trash" },
+        { key: "Shift+Alt+A / R / W / F / T", desc: "Navigate views: All files, Recent, Recent Watch, Favorites, Trash" },
         { key: displayKey(SHORTCUTS.selectAll), desc: SHORTCUTS.selectAll.desc },
         { key: displayKey(SHORTCUTS.typeAhead), desc: SHORTCUTS.typeAhead.desc },
         { key: displayKey(SHORTCUTS.escape), desc: SHORTCUTS.escape.desc },
@@ -412,6 +426,7 @@ export function getShortcutsGrouped() {
         { key: displayKey(SHORTCUTS.viewerFullscreen), desc: SHORTCUTS.viewerFullscreen.desc },
         { key: displayKey(SHORTCUTS.viewerFilmstrip), desc: SHORTCUTS.viewerFilmstrip.desc },
         { key: displayKey(SHORTCUTS.viewerLoop), desc: SHORTCUTS.viewerLoop.desc },
+        { key: displayKey(SHORTCUTS.viewerSkipIntro), desc: SHORTCUTS.viewerSkipIntro.desc },
       ],
     },
   ];

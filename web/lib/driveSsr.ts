@@ -6,7 +6,7 @@ import type { DriveFile, DriveScopeResponse, DriveShell, DriveSpace, DriveView }
 
 export type RawSearchParams = Record<string, string | string[] | undefined>;
 
-const VALID_VIEWS = new Set<DriveView>(["all", "recent", "starred", "trash", "tag"]);
+const VALID_VIEWS = new Set<DriveView>(["all", "recent", "watched", "starred", "trash", "tag"]);
 
 function firstParam(sp: RawSearchParams, key: string): string | undefined {
   const v = sp[key];
@@ -66,8 +66,12 @@ export async function loadInitialDrivePage(
 
   const layoutKey = initialView === "all" ? String(initialFolderId ?? "root") : initialView;
   const folderSort = initialPrefs.folderSorts[layoutKey];
-  const sort = folderSort?.sort || (initialView === "recent" ? "modified" : initialPrefs.sort);
-  const sortOrder = folderSort?.sortOrder || (initialView === "recent" ? "desc" : initialPrefs.sortOrder);
+  const defaultSortForView =
+    initialView === "watched" ? "watched" : initialView === "recent" ? "modified" : initialPrefs.sort;
+  const defaultOrderForView =
+    initialView === "watched" || initialView === "recent" ? "desc" : initialPrefs.sortOrder;
+  const sort = folderSort?.sort || defaultSortForView;
+  const sortOrder = folderSort?.sortOrder || defaultOrderForView;
 
   const [initialShell, fetchedScope] = await Promise.all([
     getDriveShell(space),

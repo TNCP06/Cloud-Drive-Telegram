@@ -223,6 +223,15 @@ CREATE TABLE IF NOT EXISTS bot_settings (
     value TEXT
 );
 
+CREATE TABLE IF NOT EXISTS watch_history (
+    item_id      BIGINT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+    part_id      BIGINT REFERENCES parts(id) ON DELETE SET NULL,
+    position_sec DOUBLE PRECISION NOT NULL DEFAULT 0,
+    duration_sec DOUBLE PRECISION NOT NULL DEFAULT 0,
+    completed    INTEGER NOT NULL DEFAULT 0,
+    watched_at   TEXT NOT NULL DEFAULT now_text()
+);
+
 -- Telegram users allowed to use the bot (besides OWNER_USER_ID).
 CREATE TABLE IF NOT EXISTS authorized_users (
     user_id    BIGINT PRIMARY KEY,
@@ -267,6 +276,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_unpack_jobs_active_item
     ON unpack_jobs(item_id) WHERE status IN ('queued','running');
 CREATE INDEX IF NOT EXISTS idx_purged_messages_pending
     ON purged_messages(channel_msg_id) WHERE tg_deleted = 0;
+CREATE INDEX IF NOT EXISTS idx_watch_history_watched_at
+    ON watch_history(watched_at DESC);
 
 -- ---------------------------------------------------------------------------
 -- Realtime change notification (web SSE) ----------------------------------
@@ -532,6 +543,9 @@ INSERT INTO download_jobs (id,source,remote_path,filename,size,status,progress,s
 INSERT INTO download_jobs (id,source,remote_path,filename,size,status,progress,speed,bytes_done,error,created_at,updated_at) VALUES (4,'pikpak','Movies/Deep Sea Documentary.mkv','Deep Sea Documentary.mkv',1346371584,'failed',8,NULL,106954752,'rclone: directory not found','2026-06-20 09:30:00','2026-06-20 09:30:00');
 INSERT INTO unpack_jobs (id,item_id,password,status,progress,message,created_at,updated_at) VALUES (1,30,NULL,'done',100,'Extracted 4 files','2026-05-21 09:30:00','2026-05-21 09:30:00');
 INSERT INTO bot_settings (key,value) VALUES ('web_url','https://demo.local');
+INSERT INTO watch_history (item_id,part_id,position_sec,duration_sec,completed,watched_at) VALUES (7,7,18,30,0,'2026-07-20 09:20:00');
+INSERT INTO watch_history (item_id,part_id,position_sec,duration_sec,completed,watched_at) VALUES (6,6,0,30,1,'2026-07-19 21:40:00');
+INSERT INTO watch_history (item_id,part_id,position_sec,duration_sec,completed,watched_at) VALUES (1,1,11,30,0,'2026-07-18 14:15:00');
 SELECT setval(pg_get_serial_sequence('folders','id'), coalesce((SELECT max(id) FROM folders), 1));
 SELECT setval(pg_get_serial_sequence('items','id'), coalesce((SELECT max(id) FROM items), 1));
 SELECT setval(pg_get_serial_sequence('parts','id'), coalesce((SELECT max(id) FROM parts), 1));

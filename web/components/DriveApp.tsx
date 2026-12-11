@@ -2,9 +2,10 @@
 
 import { useCallback, useEffect, useMemo, useOptimistic, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
+import Image from "next/image";
 import { useLiveRefresh } from "@/lib/useLiveRefresh";
 import { Icon } from "@/lib/icons";
-import { fmtSize } from "@/lib/format";
+import { fmtSize, fmtDate, fmtDuration } from "@/lib/format";
 import { TAG_COLORS } from "@/lib/kinds";
 import type {
   DriveFile,
@@ -15,6 +16,7 @@ import type {
   Folder,
   FolderStat,
   Tag,
+  WatchProgress,
 } from "@/lib/types";
 import { buildScopeKey } from "@/lib/driveScope";
 import {
@@ -64,6 +66,7 @@ import {
   FolderDetailsModal,
   EmptyState,
   ConfirmEmptyTrash,
+  ConfirmClearWatch,
   ConfirmRestore,
   KeyboardShortcutsModal,
   PinPromptModal,
@@ -212,8 +215,11 @@ export function DriveApp({
 
   // Scoped sort & group: check per-folder/page override first, then fallback to view default or global prefs.
   const activeFolderSort = prefs.folderSorts?.[currentLayoutKey];
-  const sort = activeFolderSort?.sort || (view === "recent" ? "modified" : prefs.sort);
-  const sortOrder = activeFolderSort?.sortOrder || (view === "recent" ? "desc" : prefs.sortOrder);
+  const defaultSortForView = (v: View) => (v === "watched" ? "watched" : v === "recent" ? "modified" : prefs.sort);
+  const defaultOrderForView = (v: View): SortOrder =>
+    v === "watched" || v === "recent" ? "desc" : prefs.sortOrder;
+  const sort = activeFolderSort?.sort || defaultSortForView(view);
+  const sortOrder = activeFolderSort?.sortOrder || defaultOrderForView(view);
 
   const activeFolderGroup = prefs.folderGroups?.[currentLayoutKey];
   const groupBy = activeFolderGroup ?? (view === "recent" ? "modified" : prefs.groupBy);
@@ -742,6 +748,7 @@ export function DriveApp({
     itemName?: string;
   } | null>(null);
   const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
+  const [confirmClearWatch, setConfirmClearWatch] = useState(false);
 
   // Preview options
   const [initialShowDetails, setInitialShowDetails] = useState(false);
@@ -897,7 +904,7 @@ export function DriveApp({
       const nextTag = tagParam && !isNaN(Number(tagParam)) ? Number(tagParam) : null;
       const nextView: View = isTrashPage
         ? "trash"
-        : viewParam && ["all", "recent", "starred", "trash", "tag"].includes(viewParam)
+        : viewParam && ["all", "recent", "watched", "starred", "trash", "tag"].includes(viewParam)
         ? viewParam
         : nextTag != null
         ? "tag"
@@ -1131,6 +1138,7 @@ export function DriveApp({
         list = files.filter((f) => f.trashed);
       }
     } else if (view === "starred") list = list.filter((f) => f.starred);
+    else if (view === "watched") list = list.filter((f) => f.watch != null);
     else if (view === "recent")
       list = list.filter((f) => (Date.now() - f.modified) / 86400000 < 14);
     else if (view === "tag") list = list.filter((f) => f.tags.includes(activeTag!));
@@ -1143,7 +1151,8 @@ export function DriveApp({
     if (q) list = list.filter((f) => f.name.toLowerCase().includes(q));
 
     // Skip pre-sort when collapseVersions will immediately sort the collapsed output.
-    const willCollapseSort = groupVersions && !q && view !== "trash" && groupBy === "none" && view !== "recent";
+    const willCollapseSort =
+      groupVersions && !q && view !== "trash" && groupBy === "none" && view !== "recent";
     if (willCollapseSort) return list;
 
     const fn = SORTS[sort].fn;
@@ -1218,8 +1227,8 @@ export function DriveApp({
     setRenderLimit(INITIAL_RENDER_BATCH);
     syncUrl({ view: nextView, folderId: null, tagId: null, query: "", previewId: null }, "push");
     const nextLayoutKey = nextView;
-    const nextSort = prefs.folderSorts?.[nextLayoutKey]?.sort || (nextView === "recent" ? "modified" : prefs.sort);
-    const nextOrder = prefs.folderSorts?.[nextLayoutKey]?.sortOrder || (nextView === "recent" ? "desc" : prefs.sortOrder);
+    const nextSort = prefs.folderSorts?.[nextLayoutKey]?.sort || defaultSortForView(nextView);
+    const nextOrder = prefs.folderSorts?.[nextLayoutKey]?.sortOrder || defaultOrderForView(nextView);
     void fetchScope({
       view: nextView,
       folderId: null,
@@ -1256,11 +1265,13 @@ export function DriveApp({
       ? "All files"
       : view === "recent"
         ? "Recent"
-        : view === "starred"
-          ? "Favorites"
-          : view === "trash"
-            ? "Trash"
-            : tagMap.get(activeTag ?? -1)?.name || "Tags";
+        : view === "watched"
+          ? "Recent Watch"
+          : view === "starred"
+            ? "Favorites"
+            : view === "trash"
+              ? "Trash"
+              : tagMap.get(activeTag ?? -1)?.name || "Tags";
 
   // "N versions" click → show all versions in the family (via search) and disable grouping.
   const pickFamily = (family: string) => {
@@ -1422,7 +1433,13 @@ export function DriveApp({
         // If at least 2 variants form a valid cohesive group, collapse them and isolate outliers
         if (validChain.length >= 2) {
           counts.set(fKey, validChain.length);
-          const rep = { ...validChain[0], variants: validChain };
+          let latestWatch = validChain[0].watch ?? null;
+          for (const v of validChain) {
+            if (v.watch && (!latestWatch || v.watch.watchedAt > latestWatch.watchedAt)) {
+              latestWatch = v.watch;
+            }
+          }
+          const rep = { ...validChain[0], variants: validChain, watch: latestWatch };
           out.push(rep);
 
           const allOutliers = [...corruptOutliers, ...duplicateOutliers, ...hierarchyOutliers];
@@ -1461,9 +1478,145 @@ export function DriveApp({
     return (
       collapsedMap.get(previewId) ??
       fileMap.get(previewId) ??
+      shellState.continueWatching.find((f) => f.id === previewId) ??
       (initialPreviewItem?.id === previewId ? initialPreviewItem : null)
     );
-  }, [previewId, collapsedMap, fileMap, initialPreviewItem]);
+  }, [previewId, collapsedMap, fileMap, shellState.continueWatching, initialPreviewItem]);
+
+  const continueWatchingDisplay = useMemo(() => {
+    const raw = shellState.continueWatching ?? [];
+    if (!raw.length) return [];
+    const out: DriveFile[] = [];
+    const seenFamilies = new Set<string>();
+    for (const cw of raw) {
+      const live = fileMap.get(cw.id);
+      const merged = live?.watch ? { ...cw, watch: live.watch } : cw;
+      if (groupVersions && merged.quality != null) {
+        if (seenFamilies.has(merged.familyKey)) continue;
+        seenFamilies.add(merged.familyKey);
+      }
+      out.push(merged);
+      if (out.length >= 8) break;
+    }
+    return out;
+  }, [shellState.continueWatching, fileMap, groupVersions]);
+
+  const invalidateWatchedCache = useCallback(() => {
+    const prefix = `${space}|watched|`;
+    for (const key of Array.from(scopeCacheRef.current.keys())) {
+      if (key.startsWith(prefix)) scopeCacheRef.current.delete(key);
+    }
+  }, [space]);
+
+  const handleWatchProgress = useCallback(
+    (itemId: number, watch: WatchProgress) => {
+      setScopeState((prev) => {
+        if (!prev.files.some((f) => f.id === itemId)) return prev;
+        const nextFiles = prev.files.map((f) => (f.id === itemId ? { ...f, watch } : f));
+        return { ...prev, files: nextFiles };
+      });
+      setShellState((prev) => {
+        const hadEntry = prev.continueWatching.some((f) => f.id === itemId);
+        const target =
+          prev.continueWatching.find((f) => f.id === itemId) ??
+          fileMap.get(itemId) ??
+          (initialPreviewItem?.id === itemId ? initialPreviewItem : null);
+        if (!target) return prev;
+        const updated = { ...target, watch };
+        const nextCw = [updated, ...prev.continueWatching.filter((f) => f.id !== itemId)].slice(0, 10);
+        return {
+          ...prev,
+          continueWatching: nextCw,
+          counts: {
+            ...prev.counts,
+            watched: hadEntry ? prev.counts.watched : prev.counts.watched + 1,
+          },
+        };
+      });
+      invalidateWatchedCache();
+    },
+    [fileMap, initialPreviewItem, invalidateWatchedCache]
+  );
+
+  const removeWatchEntry = useCallback(
+    async (item: DriveFile) => {
+      const ids = item.variants && item.variants.length > 1 ? item.variants.map((v) => v.id) : [item.id];
+      const idSet = new Set(ids);
+      setScopeState((prev) => ({
+        ...prev,
+        files:
+          view === "watched"
+            ? prev.files.filter((f) => !idSet.has(f.id))
+            : prev.files.map((f) => (idSet.has(f.id) ? { ...f, watch: null } : f)),
+      }));
+      setShellState((prev) => {
+        const removedCount = prev.continueWatching.filter((f) => idSet.has(f.id)).length;
+        return {
+          ...prev,
+          continueWatching: prev.continueWatching.filter((f) => !idSet.has(f.id)),
+          counts: {
+            ...prev.counts,
+            watched: Math.max(0, prev.counts.watched - Math.max(1, removedCount)),
+          },
+        };
+      });
+      invalidateWatchedCache();
+      for (const id of ids) {
+        await fetch("/api/watch-progress", {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ itemId: id }),
+        }).catch(() => {});
+      }
+    },
+    [view, invalidateWatchedCache]
+  );
+
+  const markWatchState = useCallback(
+    async (item: DriveFile, completed: boolean) => {
+      const watch: WatchProgress = {
+        partId: item.watch?.partId ?? item.firstPartId ?? null,
+        positionSec: 0,
+        durationSec: item.watch?.durationSec ?? 0,
+        completed,
+        watchedAt: Date.now(),
+      };
+      handleWatchProgress(item.id, watch);
+      await fetch("/api/watch-progress", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          itemId: item.id,
+          partId: watch.partId,
+          positionSec: 0,
+          durationSec: watch.durationSec,
+          completed,
+        }),
+      }).catch(() => {});
+    },
+    [handleWatchProgress]
+  );
+
+  const clearWatchHistory = useCallback(async () => {
+    setScopeState((prev) => ({
+      ...prev,
+      files: view === "watched" ? [] : prev.files.map((f) => (f.watch ? { ...f, watch: null } : f)),
+      totalCount: view === "watched" ? 0 : prev.totalCount,
+      hasMore: view === "watched" ? false : prev.hasMore,
+    }));
+    setShellState((prev) => ({
+      ...prev,
+      continueWatching: [],
+      counts: { ...prev.counts, watched: 0 },
+    }));
+    invalidateWatchedCache();
+    setConfirmClearWatch(false);
+    await fetch("/api/watch-progress", {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clearAll: true, space }),
+    }).catch(() => {});
+  }, [view, space, invalidateWatchedCache]);
 
   const groupedCollapsed = useMemo(
     () => {
@@ -1676,8 +1829,8 @@ export function DriveApp({
         folderId: prev,
         tagId: activeTag,
         query,
-        sort: prefs.folderSorts?.[targetLayoutKey]?.sort || (view === "recent" ? "modified" : prefs.sort),
-        sortOrder: prefs.folderSorts?.[targetLayoutKey]?.sortOrder || (view === "recent" ? "desc" : prefs.sortOrder),
+        sort: prefs.folderSorts?.[targetLayoutKey]?.sort || defaultSortForView(view),
+        sortOrder: prefs.folderSorts?.[targetLayoutKey]?.sortOrder || defaultOrderForView(view),
       });
       return;
     }
@@ -1891,6 +2044,7 @@ export function DriveApp({
     confirmRestore != null ||
     moveTarget != null ||
     confirmEmptyTrash ||
+    confirmClearWatch ||
     showRenameFolder != null ||
     folderDetail != null;
 
@@ -2180,6 +2334,11 @@ export function DriveApp({
       if (k === "r") {
         e.preventDefault();
         go("recent");
+        return;
+      }
+      if (k === "w") {
+        e.preventDefault();
+        go("watched");
         return;
       }
       if (k === "f") {
@@ -2473,6 +2632,7 @@ export function DriveApp({
       mediaLimit !== undefined ? rawMediaFiles.slice(0, mediaLimit) : rawMediaFiles;
 
     // Shared props for every file-cell component (grid card, tile, content row, list item).
+    const showWatchFolder = view === "watched";
     const cell = (item: DriveFile) => ({
       item,
       tags,
@@ -2489,6 +2649,10 @@ export function DriveApp({
       onSelectToggle: stableOnToggle,
       showExtensions: prefs.showExtensions,
       showDetails: prefs.showDetailItems,
+      folderName: showWatchFolder
+        ? (item.folderId != null ? folderMap.get(item.folderId)?.name ?? null : null)
+        : undefined,
+      onJumpToFolder: showWatchFolder ? stableJumpToFolder : undefined,
     });
 
     // Folders render as compact cards above the items in every layout except Details,
@@ -2919,6 +3083,18 @@ export function DriveApp({
             </button>
           )}
 
+          {view === "watched" && items.length > 0 && (
+            <button
+              className="sortbtn danger-btn"
+              style={{ color: "var(--red)", borderColor: "var(--red-dim)", background: "transparent" }}
+              onClick={() => setConfirmClearWatch(true)}
+              title="Clear watch history"
+            >
+              <Icon name="trash" size={15} />
+              Clear watch history
+            </button>
+          )}
+
           <div className="spacer"></div>
         </div>
 
@@ -2963,6 +3139,97 @@ export function DriveApp({
                 <Icon name="restore" size={14} /> Restore this folder
               </button>
             </div>
+          )}
+          {view === "all" && currentFolderId === null && !query && continueWatchingDisplay.length > 0 && (
+            <section className="continue-strip" aria-label="Continue Watching">
+              <div className="continue-head">
+                <div className="continue-title">
+                  <Icon name="watched" size={16} style={{ color: "var(--accent)" }} />
+                  <span>Continue Watching</span>
+                </div>
+                <button type="button" className="btn ghost sm" onClick={() => go("watched")}>
+                  <span>See all</span>
+                  <Icon name="chevright" size={14} />
+                </button>
+              </div>
+              <div className="continue-row scroll">
+                {continueWatchingDisplay.map((cw) => {
+                  const w = cw.watch;
+                  const pct = w
+                    ? w.completed
+                      ? 100
+                      : w.durationSec > 0
+                        ? Math.min(100, Math.max(4, Math.round((w.positionSec / w.durationSec) * 100)))
+                        : 15
+                    : 0;
+                  const cwFolder = cw.folderId != null ? folderMap.get(cw.folderId)?.name : null;
+                  const ft = fileTypeFor(cw);
+                  return (
+                    <div
+                      key={cw.id}
+                      className="cw-card"
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => openPreview(cw)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          openPreview(cw);
+                        }
+                      }}
+                    >
+                      <div className="cw-thumb">
+                        {cw.thumb ? (
+                          <Image src={cw.thumb} alt="" fill unoptimized />
+                        ) : (
+                          <Icon name={ft.icon} size={28} stroke={1.5} style={{ color: ft.tint }} />
+                        )}
+                        <span className="video-thumb-play-overlay">
+                          <Icon name="playSimple" />
+                        </span>
+                        {w && (
+                          <span className={"watch-badge" + (w.completed ? " done" : "")}>
+                            {w.completed ? "Watched" : fmtDuration(w.positionSec)}
+                          </span>
+                        )}
+                        <span className={"watch-bar" + (w?.completed ? " done" : "")} aria-hidden>
+                          <span style={{ width: `${pct}%` }} />
+                        </span>
+                      </div>
+                      <div className="cw-name" title={cw.name}>
+                        {cw.version ? cw.family : cw.name}
+                      </div>
+                      <div className="cw-meta">
+                        {w
+                          ? w.completed
+                            ? w.durationSec > 0
+                              ? `Watched · ${fmtDuration(w.durationSec)}`
+                              : "Watched"
+                            : w.durationSec > 0
+                              ? `${fmtDuration(w.positionSec)} / ${fmtDuration(w.durationSec)}`
+                              : fmtDuration(w.positionSec)
+                          : null}
+                        {w ? " · " : ""}
+                        <span suppressHydrationWarning>{fmtDate(w?.watchedAt ?? cw.modified)}</span>
+                      </div>
+                      {cwFolder && cw.folderId != null && (
+                        <button
+                          type="button"
+                          className="watch-folder-pill"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            jumpToFolder(cw.folderId);
+                          }}
+                        >
+                          <Icon name="folder" size={11} />
+                          <span>{cwFolder}</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
           )}
           {!loadingScope && items.length === 0 && currentFolders.length === 0 ? (
             <EmptyState view={view} query={query} />
@@ -3263,6 +3530,38 @@ export function DriveApp({
                     closeMenu();
                   }}
                 />
+                {(fileTypeFor(menu.item).preview === "video" || menu.item.watch != null) && (
+                  <>
+                    <MenuItem
+                      icon="watched"
+                      label={menu.item.watch?.completed ? "Mark as unwatched" : "Mark as watched"}
+                      onClick={() => {
+                        void markWatchState(menu.item, !menu.item.watch?.completed);
+                        closeMenu();
+                      }}
+                    />
+                    {menu.item.watch != null && (
+                      <MenuItem
+                        icon="close"
+                        label="Remove from watch history"
+                        onClick={() => {
+                          void removeWatchEntry(menu.item);
+                          closeMenu();
+                        }}
+                      />
+                    )}
+                  </>
+                )}
+                {view === "watched" && menu.item.folderId != null && (
+                  <MenuItem
+                    icon="folder"
+                    label="Open folder"
+                    onClick={() => {
+                      jumpToFolder(menu.item.folderId);
+                      closeMenu();
+                    }}
+                  />
+                )}
                 <div className="menu-sep"></div>
                 <MenuItem
                   icon="trash"
@@ -3379,6 +3678,7 @@ export function DriveApp({
             if (url) window.open(url, "_blank");
           }}
           onToggleStar={() => doStar(previewItem)}
+          onWatchProgress={handleWatchProgress}
           initialEditing={initialEditing}
           initialShowDetails={initialShowDetails}
           detailsOnly={detailsOnly}
@@ -3469,6 +3769,15 @@ export function DriveApp({
               if (!r.ok) setToast(r.error ?? "Failed to empty trash.");
               clearSelection();
             });
+          }}
+        />
+      )}
+
+      {confirmClearWatch && (
+        <ConfirmClearWatch
+          onCancel={() => setConfirmClearWatch(false)}
+          onConfirm={() => {
+            void clearWatchHistory();
           }}
         />
       )}

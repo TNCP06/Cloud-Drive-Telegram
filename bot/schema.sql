@@ -223,6 +223,18 @@ CREATE TABLE IF NOT EXISTS bot_settings (
     value TEXT
 );
 
+-- Video watch history & cross-device resume position per item (main & private spaces).
+-- Intentionally separate from `items.updated_at` so playback heartbeats do not reorder
+-- "Modified", pollute the upload-oriented "Recent" view, or fire SSE drive_changed storms.
+CREATE TABLE IF NOT EXISTS watch_history (
+    item_id      BIGINT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+    part_id      BIGINT REFERENCES parts(id) ON DELETE SET NULL,
+    position_sec DOUBLE PRECISION NOT NULL DEFAULT 0,
+    duration_sec DOUBLE PRECISION NOT NULL DEFAULT 0,
+    completed    INTEGER NOT NULL DEFAULT 0,
+    watched_at   TEXT NOT NULL DEFAULT now_text()
+);
+
 -- Telegram users allowed to use the bot (besides OWNER_USER_ID).
 CREATE TABLE IF NOT EXISTS authorized_users (
     user_id    BIGINT PRIMARY KEY,
@@ -269,6 +281,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_unpack_jobs_active_item
     ON unpack_jobs(item_id) WHERE status IN ('queued','running');
 CREATE INDEX IF NOT EXISTS idx_purged_messages_pending
     ON purged_messages(channel_msg_id) WHERE tg_deleted = 0;
+CREATE INDEX IF NOT EXISTS idx_watch_history_watched_at
+    ON watch_history(watched_at DESC);
 
 -- ---------------------------------------------------------------------------
 -- Realtime change notification (web SSE) ----------------------------------

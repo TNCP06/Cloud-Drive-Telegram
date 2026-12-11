@@ -6,7 +6,7 @@ import { useRouter } from "next/navigation";
 import { Icon } from "@/lib/icons";
 import { KINDS, TAG_COLORS } from "@/lib/kinds";
 import { fileTypeFor } from "@/lib/fileType";
-import { fmtSize, fmtDate, trashDaysLeft } from "@/lib/format";
+import { fmtSize, fmtDate, fmtDuration, trashDaysLeft } from "@/lib/format";
 import { getCachedGallery, loadGallery } from "@/lib/gallery-cache";
 import { getCachedPreviewSrc, loadPreviewImage } from "@/lib/preview-cache";
 import { TagPicker } from "./TagPicker";
@@ -15,7 +15,7 @@ import { DocPreview } from "./DocPreview";
 import { SubtitleDialog } from "./SubtitleDialog";
 import { SHORTCUTS, withShortcut } from "@/lib/shortcuts";
 import { reharvestThumbnail, uploadThumbnail } from "@/app/actions";
-import type { DriveFile, Folder, GalleryPart, Kind, Tag } from "@/lib/types";
+import type { DriveFile, Folder, GalleryPart, Kind, Tag, WatchProgress } from "@/lib/types";
 
 const THUMB_MAX_DIM = 320;
 const THUMB_QUALITY = 0.85;
@@ -93,6 +93,7 @@ export function PreviewDrawer({
   onUngroupVariant,
   onDownload,
   onToggleStar,
+  onWatchProgress,
   navFiles,
   onJumpToFile,
   onJumpToFolder,
@@ -115,6 +116,7 @@ export function PreviewDrawer({
   onUngroupVariant?: (variant: DriveFile, newTitle: string) => void;
   onDownload?: () => void;
   onToggleStar?: () => void;
+  onWatchProgress?: (itemId: number, watch: WatchProgress) => void;
   navFiles?: DriveFile[];
   onJumpToFile?: (file: DriveFile) => void;
   onJumpToFolder?: (folderId: number | null) => void;
@@ -382,22 +384,38 @@ export function PreviewDrawer({
 
   // Album gallery is loaded on-demand (only for multi-part media). The cover (item.thumb)
   // shows instantly; the thumbnail strip appears after the fetch completes. When arriving via a
-  // strip thumb of a different album, land on that album's chosen part instead of the first.
+  // strip thumb of a different album, land on that album's chosen part instead of the first;
+  // otherwise resume the last watched part if present.
+  const watchPartIdRef = useRef<number | null>(item.watch?.partId ?? null);
+  watchPartIdRef.current = item.watch?.partId ?? null;
   useEffect(() => {
     const pending = pendingPartRef.current;
     pendingPartRef.current = null;
+    const savedPartId = watchPartIdRef.current;
+    const applyWatchPart = (list: GalleryPart[]) => {
+      if (pending && pending.id === item.id) return;
+      if (savedPartId != null) {
+        const idx = list.findIndex((p) => p.partId === savedPartId);
+        if (idx >= 0) setActiveIdx(idx);
+      }
+    };
     setActiveIdx(pending && pending.id === item.id ? pending.idx : 0);
     if (item.kind === "media" && item.parts > 1) {
       // Cache hit → render immediately without touching the database at all.
       const cached = getCachedGallery(item.id);
       if (cached) {
         setGallery(cached);
+        applyWatchPart(cached);
         return;
       }
       let alive = true;
       setGallery(null);
       loadGallery(item.id)
-        .then((g) => alive && setGallery(g))
+        .then((g) => {
+          if (!alive) return;
+          setGallery(g);
+          applyWatchPart(g);
+        })
         .catch(() => alive && setGallery([]));
       return () => {
         alive = false;
@@ -441,9 +459,13 @@ export function PreviewDrawer({
   // Always ≥1 entry (the item itself when there's no multi-part gallery) so the bottom box's
   // filmstrip stays consistent — and present — even for single/thumbless media.
   const activeGallery = (gallery && gallery.length > 0 ? gallery : null) ?? galMap[item.id];
-  const partsList: GalleryPart[] = activeGallery && activeGallery.length > 0
-    ? activeGallery
-    : [{ partId: item.firstPartId ?? 0, fileName: item.fileName, thumb: item.thumb, size: item.size }];
+  const partsList = useMemo<GalleryPart[]>(
+    () =>
+      activeGallery && activeGallery.length > 0
+        ? activeGallery
+        : [{ partId: item.firstPartId ?? 0, fileName: item.fileName, thumb: item.thumb, size: item.size }],
+    [activeGallery, item.firstPartId, item.fileName, item.thumb, item.size]
+  );
   const activePart = partsList[Math.min(activeIdx, partsList.length - 1)] as GalleryPart | undefined;
 
   // Top-left title follows the file actually on stage. For a multi-part album each part
@@ -599,6 +621,19 @@ export function PreviewDrawer({
     }
   }, [activeIdx, last, hasNextFile, hasPrevFile, onNavigateFile]);
 
+  const nextEpisodeTitle = useMemo(() => {
+    if (activeIdx < last) {
+      const nextPart = partsList[activeIdx + 1];
+      return nextPart?.fileName?.trim() || `Part ${activeIdx + 2}`;
+    }
+    if (hasNextFile && navFiles && navFiles.length > 0) {
+      const idx = navFiles.findIndex((f) => f.id === item.id);
+      const nextFile = idx >= 0 ? navFiles[idx + 1] : null;
+      if (nextFile) return nextFile.version ? nextFile.family : nextFile.name;
+    }
+    return null;
+  }, [activeIdx, last, partsList, hasNextFile, navFiles, item.id]);
+
   // Keyboard. Esc closes (detail panel first if open). For videos, Plyr owns the
   // media shortcuts (←/→ seek 5s, f fullscreen, m mute, space play) — we only add
   // Shift+←/→ to jump between parts/files. For non-video items, ←/→ navigates.
@@ -660,6 +695,14 @@ export function PreviewDrawer({
         e.preventDefault();
         e.stopPropagation();
         openPopup(() => setSubsOpen(true));
+        return;
+      }
+
+      // "S" skips forward 83s (anime opening/intro skip) when a video is open.
+      if (isVideoStage && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && (e.key === "s" || e.key === "S")) {
+        e.preventDefault();
+        e.stopPropagation();
+        clickPlayerControl(".plyr__control.tcd-skip83");
         return;
       }
 
@@ -807,6 +850,11 @@ export function PreviewDrawer({
                   src={`/api/stream/${activePart!.partId}`}
                   poster={activePart!.thumb || undefined}
                   partId={activePart!.partId}
+                  itemId={item.id}
+                  initialWatch={item.watch}
+                  onWatchProgress={onWatchProgress}
+                  nextEpisodeTitle={nextEpisodeTitle}
+                  onPlayNextEpisode={canNext ? () => go(1) : undefined}
                   qualities={qualityOptions}
                   subVersion={subsBump}
                   onToggleFullscreen={toggleFullscreen}
@@ -1198,6 +1246,20 @@ export function PreviewDrawer({
                       )}
                       <dt>Added</dt>
                       <dd>{fmtDate(item.added)}</dd>
+                      {item.watch && (
+                        <>
+                          <dt>Watch progress</dt>
+                          <dd>
+                            {item.watch.completed
+                              ? item.watch.durationSec > 0
+                                ? `Watched · ${fmtDuration(item.watch.durationSec)}`
+                                : "Watched"
+                              : item.watch.durationSec > 0
+                                ? `${fmtDuration(item.watch.positionSec)} / ${fmtDuration(item.watch.durationSec)}`
+                                : fmtDuration(item.watch.positionSec)}
+                          </dd>
+                        </>
+                      )}
                       {item.trashed && item.deletedAt != null && (
                         <>
                           <dt>Trash</dt>

@@ -339,6 +339,22 @@ async def ensure_subtitles_schema(db) -> None:
         pass
 
 
+async def ensure_watch_history_schema(db) -> None:
+    """Create `watch_history` if missing so older DB volumes migrate automatically."""
+    await db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS watch_history (
+            item_id      BIGINT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+            part_id      BIGINT REFERENCES parts(id) ON DELETE SET NULL,
+            position_sec DOUBLE PRECISION NOT NULL DEFAULT 0,
+            duration_sec DOUBLE PRECISION NOT NULL DEFAULT 0,
+            completed    INTEGER NOT NULL DEFAULT 0,
+            watched_at   TEXT NOT NULL DEFAULT now_text()
+        )
+        """
+    )
+
+
 async def ensure_purge_schema(db) -> None:
     """Create `purged_messages` if it is missing.
 
@@ -446,6 +462,10 @@ _PERFORMANCE_MIGRATIONS: tuple[tuple[str, str], ...] = (
         "idx_purged_messages_pending",
         "CREATE INDEX IF NOT EXISTS idx_purged_messages_pending ON purged_messages(channel_msg_id) WHERE tg_deleted = 0",
     ),
+    (
+        "idx_watch_history_watched_at",
+        "CREATE INDEX IF NOT EXISTS idx_watch_history_watched_at ON watch_history(watched_at DESC)",
+    ),
     ("uq_tags_name_ci", "CREATE UNIQUE INDEX IF NOT EXISTS uq_tags_name_ci ON tags(lower(name))"),
     (
         "uq_folders_parent_name_ci",
@@ -465,6 +485,10 @@ async def ensure_performance_indexes(db) -> None:
     legacy rows logs a warning rather than silently aborting later non-unique indexes.
     """
     await ensure_purge_schema(db)
+    try:
+        await ensure_watch_history_schema(db)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Auto-migration skipped for watch_history: %s", exc)
     for label, sql in _PERFORMANCE_MIGRATIONS:
         try:
             await db.execute(sql)

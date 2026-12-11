@@ -337,6 +337,56 @@ export function ConfirmEmptyTrash({
   );
 }
 
+export function ConfirmClearWatch({
+  onCancel,
+  onConfirm,
+}: {
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useDialogFocusTrap(dialogRef);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onCancel();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onCancel]);
+
+  return (
+    <div
+      className="overlay"
+      style={{ zIndex: 320 }}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onCancel();
+      }}
+    >
+      <div ref={dialogRef} className="dialog" style={{ maxWidth: 420 }}>
+        <div className="dhead">
+          <h2>Clear watch history</h2>
+        </div>
+        <div className="dbody">
+          <p className="sub" style={{ fontSize: 14, lineHeight: 1.5 }}>
+            Clear all items from <strong>Recent Watch</strong> in this space? Your files and folders
+            will not be deleted.
+          </p>
+        </div>
+        <div className="dfoot">
+          <button className="btn subtle" onClick={onCancel} autoFocus>
+            Cancel
+          </button>
+          <button className="btn danger" onClick={onConfirm}>
+            <Icon name="trash" size={16} />
+            Clear watch history
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function CreateFolderModal({
   onClose,
   onCreate,
@@ -912,7 +962,9 @@ export function EmptyState({ view, query }: { view: string; query: string }) {
         ? { icon: "star", h: "No favorites yet", p: "Star files to find them here quickly." }
         : view === "recent"
           ? { icon: "recent", h: "No recent activity", p: "Recently modified files will appear here." }
-          : view === "tag"
+          : view === "watched"
+            ? { icon: "watched", h: "No watch history yet", p: "Videos you watch for at least 5 seconds will appear here so you can resume anytime." }
+            : view === "tag"
             ? { icon: "tag", h: "This tag is empty", p: "Tag files via the caption when uploading." }
             : { icon: "cloud", h: "Drive is empty", p: "Send files to your Telegram channel with the correct caption format to start filling the archive." };
   return (
