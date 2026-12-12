@@ -461,7 +461,7 @@ function FileCardComponent({
             which would override it in every layout. */}
         <div className="thumb">
           {item.thumb ? (
-            <Image src={item.thumb!} alt="" fill unoptimized />
+            <Image src={item.thumb!} alt="" fill unoptimized decoding="async" />
           ) : (
             <TypeTile item={item} size={40} />
           )}
@@ -607,7 +607,7 @@ function FileRowComponent({
             style={item.thumb ? { position: "relative", overflow: "hidden" } : { background: `color-mix(in oklab, ${ft.tint} 12%, var(--card-2))` }}
           >
             {item.thumb ? (
-              <Image src={item.thumb} alt="" fill unoptimized style={{ objectFit: "cover" }} />
+              <Image src={item.thumb} alt="" fill unoptimized decoding="async" style={{ objectFit: "cover" }} />
             ) : (
               <Icon name={ft.icon} size={19} stroke={1.5} style={{ color: ft.tint }} />
             )}
@@ -763,7 +763,7 @@ function FileTileComponent({
       <div style={{ position: "relative", flex: "none" }}>
         <div className="tile-thumb" style={{ background: `color-mix(in oklab, ${ft.tint} 10%, var(--card-2))` }}>
           {item.thumb ? (
-            <Image src={item.thumb} alt="" fill unoptimized style={{ objectFit: "cover" }} />
+            <Image src={item.thumb} alt="" fill unoptimized decoding="async" style={{ objectFit: "cover" }} />
           ) : (
             <Icon name={ft.icon} size={26} stroke={1.5} style={{ color: ft.tint }} />
           )}
@@ -844,7 +844,7 @@ function FileContentComponent({
       <div style={{ position: "relative", flex: "none" }}>
         <div className="crow-thumb">
           {item.thumb ? (
-            <Image src={item.thumb} alt="" fill unoptimized style={{ objectFit: "cover" }} />
+            <Image src={item.thumb} alt="" fill unoptimized decoding="async" style={{ objectFit: "cover" }} />
           ) : (
             <div className="crow-ico" style={{ background: `color-mix(in oklab, ${ft.tint} 12%, var(--card-2))` }}>
               <Icon name={ft.icon} size={26} stroke={1.5} style={{ color: ft.tint }} />
@@ -928,7 +928,7 @@ function FileListItemComponent({
       <SelectCheck item={item} selected={selected} onSelectToggle={onSelectToggle} cls="litem-check" />
       {item.thumb ? (
         <span className="litem-ico" style={{ position: "relative", width: 20, height: 20, borderRadius: 4, overflow: "hidden", display: "inline-block", flex: "none" }}>
-          <Image src={item.thumb} alt="" fill unoptimized style={{ objectFit: "cover" }} />
+          <Image src={item.thumb} alt="" fill unoptimized decoding="async" style={{ objectFit: "cover" }} />
         </span>
       ) : (
         <Icon name={ft.icon} size={18} stroke={1.5} className="litem-ico" style={{ color: ft.tint }} />

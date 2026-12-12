@@ -34,6 +34,7 @@ This is the current ownership map for the public entry points and the main flows
 | `web/lib/staging.ts` | Safe staging path handling |
 | `web/lib/driveEvents.ts` | Shared PostgreSQL LISTEN connection |
 | `web/components/DriveApp.tsx` | Dashboard orchestration and optimistic mutations |
+| `web/components/VirtualizedDriveView.tsx` | Quantized `@tanstack/react-virtual` renderer across all 8 drive layouts |
 | `web/components/PreviewDrawer.tsx` | Media/document preview UI |
 | `web/components/UploadProvider.tsx` | Client upload queue and persistence |
 

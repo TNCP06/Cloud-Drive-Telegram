@@ -684,6 +684,10 @@ export function LanguageToggle() {
       rafId = null;
       if (cancelled || pendingNodes.size === 0) return;
       const curLocale = localeRef.current;
+      if (curLocale === "en") {
+        pendingNodes.clear();
+        return;
+      }
       const batch = Array.from(pendingNodes);
       pendingNodes.clear();
       for (const n of batch) {
@@ -693,8 +697,9 @@ export function LanguageToggle() {
 
     const start = () => {
       if (cancelled) return;
-      applyTranslations(localeRef.current);
+      if (localeRef.current !== "en") applyTranslations(localeRef.current);
       observer = new MutationObserver((mutations) => {
+        if (localeRef.current === "en") return;
         for (const m of mutations) {
           for (const added of m.addedNodes) {
             pendingNodes.add(added);

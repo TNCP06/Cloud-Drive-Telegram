@@ -30,17 +30,14 @@ import {
 import { parseMediaQuality, QUALITY_TOKEN } from "@/lib/version";
 import { Sidebar, type Counts, type Storage } from "./Sidebar";
 import {
-  FileCard,
-  FileRow,
-  FileTile,
-  FileContent,
-  FileListItem,
-  FolderCard,
-  FolderRow,
-  FileFolderCard,
   Menu,
   MenuItem,
 } from "./FileViews";
+import {
+  VirtualizedDriveView,
+  type SelKey,
+  type VirtualDriveNavHandle,
+} from "./VirtualizedDriveView";
 import { fileTypeFor } from "@/lib/fileType";
 import { PreviewDrawer } from "./PreviewDrawer";
 import { TagManager } from "./TagManager";
@@ -99,14 +96,12 @@ import { useUpload } from "./UploadProvider";
 import { DEFAULT_PART_MB } from "@/lib/uploadClient";
 
 type View = DriveView;
-const INITIAL_RENDER_BATCH = 60;
 
 /* ---- Unified selection keys ----
    Files and folders share one selection model so they behave identically (Ctrl/Shift
    range, arrow-nav, Ctrl+A, the floating toolbar). Item and folder IDs live in
    different tables and can collide, so every selected entry is tagged: `i:<id>` for a
    file, `f:<id>` for a folder. */
-type SelKey = string;
 const ik = (id: number): SelKey => `i:${id}`;
 const fk = (id: number): SelKey => `f:${id}`;
 const isItemKey = (k: SelKey) => k.charCodeAt(0) === 105; // 'i'
@@ -190,7 +185,6 @@ export function DriveApp({
   const [searchInputValue, setSearchInputValue] = useState(initialQuery);
   const [query, setQuery] = useState(initialQuery);
   const [previewId, setPreviewId] = useState<number | null>(initialPreviewId);
-  const [renderLimit, setRenderLimit] = useState(INITIAL_RENDER_BATCH);
   const [loadingScope, setLoadingScope] = useState(false);
   const [showScopeLoader, setShowScopeLoader] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -512,7 +506,6 @@ export function DriveApp({
     if (searchInputValue === curQ) return;
     if (!searchInputValue) {
       setQuery("");
-      setRenderLimit(INITIAL_RENDER_BATCH);
       const cur = navStateRef.current;
       syncUrl({ view: cur.view, folderId: cur.currentFolderId, tagId: cur.activeTag, query: "", previewId: cur.previewId }, "replace");
       void fetchScopeRef.current({
@@ -527,7 +520,6 @@ export function DriveApp({
     }
     const timer = setTimeout(() => {
       setQuery(searchInputValue);
-      setRenderLimit(INITIAL_RENDER_BATCH);
       const cur = navStateRef.current;
       syncUrl({ view: cur.view, folderId: cur.currentFolderId, tagId: cur.activeTag, query: searchInputValue, previewId: cur.previewId }, "replace");
       void fetchScopeRef.current({
@@ -933,7 +925,6 @@ export function DriveApp({
         applyFolderTransitionRef.current(targetFolderId, fromId);
       }
       if (scopeChanged) {
-        setRenderLimit(INITIAL_RENDER_BATCH);
         void fetchScopeRef.current({
           view: nextView,
           folderId: targetFolderId,
@@ -1224,7 +1215,6 @@ export function DriveApp({
     setCurrentFolderId(null);
     setFolderHistory([]);
     clearSelection();
-    setRenderLimit(INITIAL_RENDER_BATCH);
     syncUrl({ view: nextView, folderId: null, tagId: null, query: "", previewId: null }, "push");
     const nextLayoutKey = nextView;
     const nextSort = prefs.folderSorts?.[nextLayoutKey]?.sort || defaultSortForView(nextView);
@@ -1246,7 +1236,6 @@ export function DriveApp({
     setCurrentFolderId(null);
     setFolderHistory([]);
     clearSelection();
-    setRenderLimit(INITIAL_RENDER_BATCH);
     syncUrl({ view: "tag", folderId: null, tagId: id, query: "", previewId: null }, "push");
     const nextSort = prefs.folderSorts?.["tag"]?.sort || prefs.sort;
     const nextOrder = prefs.folderSorts?.["tag"]?.sortOrder || prefs.sortOrder;
@@ -1277,7 +1266,6 @@ export function DriveApp({
   const pickFamily = (family: string) => {
     setSearchInputValue(family);
     setQuery(family);
-    setRenderLimit(INITIAL_RENDER_BATCH);
     syncUrl({ view, folderId: currentFolderId, tagId: activeTag, query: family, previewId }, "replace");
     void fetchScope({
       view,
@@ -1659,28 +1647,6 @@ export function DriveApp({
     });
   }, [collapsedItems.list, layout]);
 
-  // Progressive windowing: slice rendered DOM cards to `renderLimit` so opening a large
-  // folder (e.g. 400+ items) mounts only the first 60 cards in <10ms and grows smoothly on scroll.
-  const totalDisplayCount =
-    layout === "xl" ? nonMediaFiles.length + navList.length : collapsedItems.list.length;
-
-  const renderedGroups = useMemo(() => {
-    if (!groupedCollapsed) return null;
-    let remaining = Math.max(0, renderLimit - nonMediaFiles.length);
-    const out: typeof groupedCollapsed = [];
-    for (const g of groupedCollapsed) {
-      if (remaining <= 0) break;
-      if (g.list.length <= remaining) {
-        out.push(g);
-        remaining -= g.list.length;
-      } else {
-        out.push({ ...g, list: g.list.slice(0, remaining) });
-        remaining = 0;
-      }
-    }
-    return out;
-  }, [groupedCollapsed, renderLimit, nonMediaFiles.length]);
-
   const navIndex = previewId == null ? -1 : navList.findIndex((f) => f.id === previewId);
   const hasPrevFile = navIndex > 0;
   const hasNextFile = navIndex >= 0 && navIndex < navList.length - 1;
@@ -1780,7 +1746,6 @@ export function DriveApp({
     const fromId = currentFolderId;
     setFolderHistory((h) => [...h, currentFolderId]);
     setCurrentFolderId(id);
-    setRenderLimit(INITIAL_RENDER_BATCH);
     applyFolderTransition(id, fromId);
     if (pushHistory) {
       syncUrl({ view, folderId: id, tagId: activeTag, query, previewId }, "push");
@@ -1801,7 +1766,6 @@ export function DriveApp({
     const fromId = currentFolderId;
     setFolderHistory((h) => [...h, currentFolderId]);
     setCurrentFolderId(folderId);
-    setRenderLimit(INITIAL_RENDER_BATCH);
     applyFolderTransition(folderId, fromId);
     syncUrl({ view: "all", folderId, tagId: null, query: "", previewId }, "push");
     const targetLayoutKey = folderId?.toString() || "root";
@@ -1820,7 +1784,6 @@ export function DriveApp({
       const fromId = currentFolderId;
       setFolderHistory((h) => h.slice(0, -1));
       setCurrentFolderId(prev);
-      setRenderLimit(INITIAL_RENDER_BATCH);
       applyFolderTransition(prev, fromId);
       syncUrl({ view, folderId: prev, tagId: activeTag, query, previewId }, "push");
       const targetLayoutKey = view === "all" ? (prev?.toString() || "root") : view;
@@ -1853,66 +1816,80 @@ export function DriveApp({
     return visibleKeys[0] ?? null;
   }, [focusedKey, selected, visibleKeySet, visibleKeys]);
 
-  // Expand render window if pending focus restoration / focused key targets an off-batch index.
-  useEffect(() => {
-    const keyToCheck = pendingRestoreKeyRef.current || focusedKey;
-    if (!keyToCheck) return;
-    const visIdx = visibleKeys.indexOf(keyToCheck);
-    const itemIdx = visIdx - currentFolders.length;
-    if (itemIdx >= renderLimit) {
-      setRenderLimit(itemIdx + 30);
-    }
-  }, [focusedKey, visibleKeys, currentFolders.length, renderLimit]);
+  const virtualNavRef = useRef<VirtualDriveNavHandle | null>(null);
+  const pendingFocusTimerRef = useRef<number | null>(null);
+
+  // Scroll the virtualizer cleanly to `targetKey` if unmounted/clipped, then focus it.
+  const focusOrScheduleKey = useCallback(
+    (targetKey: SelKey, align: "auto" | "center" | "start" = "auto") => {
+      if (pendingFocusTimerRef.current != null) {
+        cancelAnimationFrame(pendingFocusTimerRef.current);
+        pendingFocusTimerRef.current = null;
+      }
+      const scroller = contentRef.current;
+      const existing = scroller?.querySelector<HTMLElement>(`[data-key="${targetKey}"]`);
+      if (existing && scroller) {
+        pendingRestoreKeyRef.current = null;
+        const sRect = scroller.getBoundingClientRect();
+        const eRect = existing.getBoundingClientRect();
+        if (eRect.top < sRect.top || eRect.bottom > sRect.bottom) {
+          virtualNavRef.current?.scrollToKey(targetKey, align);
+          existing.scrollIntoView({ block: "nearest", inline: "nearest" });
+        }
+        existing.focus({ preventScroll: true });
+        return;
+      }
+
+      pendingRestoreKeyRef.current = targetKey;
+      const scrolled = virtualNavRef.current?.scrollToKey(targetKey, align);
+      if (!scrolled) return;
+
+      let attempts = 0;
+      const step = () => {
+        attempts += 1;
+        const el = contentRef.current?.querySelector<HTMLElement>(`[data-key="${targetKey}"]`);
+        if (el) {
+          pendingRestoreKeyRef.current = null;
+          el.focus({ preventScroll: true });
+          el.scrollIntoView({ block: "nearest", inline: "nearest" });
+          pendingFocusTimerRef.current = null;
+          return;
+        }
+        if (attempts < 8) {
+          pendingFocusTimerRef.current = requestAnimationFrame(step);
+        } else {
+          pendingFocusTimerRef.current = null;
+        }
+      };
+      pendingFocusTimerRef.current = requestAnimationFrame(step);
+    },
+    []
+  );
 
   // Auto-scroll and DOM-focus restoration when returning to a folder or ancestor
   useEffect(() => {
     const restoreKey = pendingRestoreKeyRef.current;
-    if (!restoreKey) return;
+    if (!restoreKey || !visibleKeySet.has(restoreKey)) return;
+    focusOrScheduleKey(restoreKey, "center");
+  }, [currentFolderId, visibleKeySet, focusOrScheduleKey]);
 
-    const tryFocus = () => {
-      const el = contentRef.current?.querySelector<HTMLElement>(`[data-key="${restoreKey}"]`);
-      if (el) {
-        pendingRestoreKeyRef.current = null;
-        el.focus({ preventScroll: true });
-        el.scrollIntoView({ block: "nearest", inline: "nearest" });
-        return true;
-      }
-      return false;
-    };
-
-    if (tryFocus()) return;
-
-    // Retry once in the next paint tick if DOM nodes haven't committed yet
-    const timer = setTimeout(() => {
-      tryFocus();
-      pendingRestoreKeyRef.current = null;
-    }, 50);
-    return () => clearTimeout(timer);
-  }, [currentFolderId, visibleKeys, renderLimit]);
-
-  // Progressive scroll expansion + automatic next-page loading when approaching bottom.
+  // Automatic next-page loading when approaching the bottom (>600 items).
   const loadMoreSentinelRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const sentinel = loadMoreSentinelRef.current;
     const root = contentRef.current;
-    if (!sentinel || !root) return;
-    const needsExpand = renderLimit < totalDisplayCount || scopeState.hasMore;
-    if (!needsExpand) return;
+    if (!sentinel || !root || !scopeState.hasMore) return;
 
     const obs = new IntersectionObserver(
       (entries) => {
         if (!entries.some((e) => e.isIntersecting)) return;
-        if (renderLimit < totalDisplayCount) {
-          setRenderLimit((n) => Math.min(totalDisplayCount, n + INITIAL_RENDER_BATCH));
-        } else if (scopeState.hasMore) {
-          void loadMoreServerItems();
-        }
+        void loadMoreServerItems();
       },
       { root, rootMargin: "0px 0px 900px 0px" }
     );
     obs.observe(sentinel);
     return () => obs.disconnect();
-  }, [renderLimit, totalDisplayCount, scopeState.hasMore, loadMoreServerItems]);
+  }, [scopeState.hasMore, loadMoreServerItems]);
 
   // Folder-cell wiring — folders share the file selection model.
   const onFolderOpen = (id: number) => {
@@ -1963,8 +1940,8 @@ export function DriveApp({
     onFolderDetail,
     onFolderToggle,
   };
-  const uiHandlersRef = useRef({ go, goTag, exitPrivate, jumpToFolder, updatePrefs });
-  uiHandlersRef.current = { go, goTag, exitPrivate, jumpToFolder, updatePrefs };
+  const uiHandlersRef = useRef({ go, goTag, exitPrivate, jumpToFolder, updatePrefs, sort, setSort, setSortOrder });
+  uiHandlersRef.current = { go, goTag, exitPrivate, jumpToFolder, updatePrefs, sort, setSort, setSortOrder };
   const stableGo = useCallback((v: string) => uiHandlersRef.current.go(v), []);
   const stableGoTag = useCallback((id: number) => uiHandlersRef.current.goTag(id), []);
   const stableOpenManageTags = useCallback(() => setManageTags(true), []);
@@ -1984,50 +1961,11 @@ export function DriveApp({
   const stableFolderDetail = useCallback((f: Folder) => cellHandlersRef.current.onFolderDetail(f), []);
   const stableFolderToggle = useCallback((f: Folder) => cellHandlersRef.current.onFolderToggle(f), []);
 
-  const folderCell = (folder: Folder) => {
-    const s = statOf(folder.id);
-    return {
-      folder,
-      onOpen: stableFolderOpen,
-      onMenu: stableFolderMenu,
-      onSelect: stableFolderSelect,
-      onDetail: stableFolderDetail,
-      onSelectToggle: stableFolderToggle,
-      selected: selectedSet.has(fk(folder.id)),
-      focused: activeRovingKey === fk(folder.id),
-      itemCount: s.items,
-      subfolderCount: s.subfolders,
-    };
-  };
-  // Render a compact folders and non-media files grid (used above the files grid).
-  const renderFoldersGrid = (nonMediaList: DriveFile[]) => {
-    if (currentFolders.length === 0 && nonMediaList.length === 0) return null;
-    return (
-      <div className="grid folders" data-layout={layout}>
-        {currentFolders.map((folder) => (
-          <FolderCard key={`folder-${folder.id}`} {...folderCell(folder)} />
-        ))}
-        {nonMediaList.map((item) => (
-          <FileFolderCard
-            key={item.id}
-            item={item}
-            tags={tags}
-            tagMap={tagMap}
-            onStar={stableOnStar}
-            onMenu={stableOnMenu}
-            onOpen={stableOnOpen}
-            onSelect={stableOnSelect}
-            onDetail={stableOnDetail}
-            selected={selectedSet.has(ik(item.id))}
-            focused={activeRovingKey === ik(item.id)}
-            onSelectToggle={stableOnToggle}
-            showExtensions={prefs.showExtensions}
-            showDetails={prefs.showDetailItems}
-          />
-        ))}
-      </div>
-    );
-  };
+  const toggleSortColumn = useCallback((key: string, defOrder: SortOrder) => {
+    const cur = uiHandlersRef.current;
+    if (cur.sort === key) cur.setSortOrder((o) => (o === "asc" ? "desc" : "asc"));
+    else cur.setSort(key, defOrder);
+  }, []);
 
   const isOverlayOpen =
     previewId != null ||
@@ -2049,17 +1987,22 @@ export function DriveApp({
     folderDetail != null;
 
   // Focus restoration: remember active element before overlay opens, restore when it closes
+  const wasOverlayOpenRef = useRef(false);
   useEffect(() => {
     if (isOverlayOpen) {
-      lastActiveElementRef.current = document.activeElement as HTMLElement | null;
-    } else if (lastFocusedKeyRef.current || lastActiveElementRef.current) {
+      if (!wasOverlayOpenRef.current) {
+        lastActiveElementRef.current = document.activeElement as HTMLElement | null;
+      }
+      wasOverlayOpenRef.current = true;
+      return;
+    }
+    if (!wasOverlayOpenRef.current) return;
+    wasOverlayOpenRef.current = false;
+    if (lastFocusedKeyRef.current || lastActiveElementRef.current) {
       const timer = setTimeout(() => {
-        if (lastFocusedKeyRef.current) {
-          const el = contentRef.current?.querySelector<HTMLElement>(`[data-key="${lastFocusedKeyRef.current}"]`);
-          if (el) {
-            el.focus();
-            return;
-          }
+        if (lastFocusedKeyRef.current && visibleKeySet.has(lastFocusedKeyRef.current)) {
+          focusOrScheduleKey(lastFocusedKeyRef.current, "auto");
+          return;
         }
         if (lastActiveElementRef.current && document.contains(lastActiveElementRef.current)) {
           lastActiveElementRef.current.focus();
@@ -2067,7 +2010,7 @@ export function DriveApp({
       }, 50);
       return () => clearTimeout(timer);
     }
-  }, [isOverlayOpen]);
+  }, [isOverlayOpen, focusOrScheduleKey, visibleKeySet]);
 
   // Arrow-key navigation between focused entries (files AND folders). Uses live DOM
   // geometry so it works for every layout (grid columns, list rows, column-flow):
@@ -2427,155 +2370,63 @@ export function DriveApp({
         lastFolderFocusRef.current.set(currentFolderId, targetKey);
         setSelected([targetKey]);
         setSelectAnchor(targetKey);
-
-        const el = contentRef.current?.querySelector<HTMLElement>(`[data-key="${targetKey}"]`);
-        if (el) {
-          el.focus({ preventScroll: true });
-          el.scrollIntoView({ block: "nearest", inline: "nearest" });
-        } else {
-          pendingRestoreKeyRef.current = targetKey;
-          const visIdx = visibleKeys.indexOf(targetKey);
-          const itemIdx = visIdx - currentFolders.length;
-          if (itemIdx >= renderLimit) {
-            setRenderLimit(itemIdx + 30);
-          }
-        }
+        focusOrScheduleKey(targetKey, "auto");
       }
       return;
     }
 
-    const arrows = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"];
-    if (!arrows.includes(e.key) || typing || overlayOpen) return;
-    const container = contentRef.current;
-    if (!container) return;
-    const nodes = Array.from(container.querySelectorAll<HTMLElement>("[data-key]"));
-    if (!nodes.length) return;
+    const arrows = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"] as const;
+    type ArrowKey = (typeof arrows)[number];
+    if (!arrows.includes(e.key as ArrowKey) || typing || overlayOpen) return;
+    if (!visibleKeys.length) return;
     e.preventDefault();
-    const keyOf = (n: HTMLElement) => n.dataset.key!;
+
     const active = document.activeElement as HTMLElement | null;
-    const idx = active ? nodes.indexOf(active) : -1;
+    const activeDataKey =
+      active && contentRef.current?.contains(active) ? active.dataset.key : undefined;
+    const currentKey =
+      (activeDataKey && visibleKeySet.has(activeDataKey) ? activeDataKey : null) ??
+      (focusedKey && visibleKeySet.has(focusedKey) ? focusedKey : null);
 
     // Nothing focused yet → land on the selected entry (or the first) and select it.
-    if (idx === -1) {
-      const start = nodes.find((n) => selectedSet.has(keyOf(n))) ?? nodes[0];
-      start.focus();
-      const skey = keyOf(start);
-      setFocusedKey(skey);
-      lastFocusedKeyRef.current = skey;
-      lastFolderFocusRef.current.set(currentFolderId, skey);
-      setSelected([skey]);
-      setSelectAnchor(skey);
+    if (!currentKey) {
+      const startKey = visibleKeys.find((k) => selectedSet.has(k)) ?? visibleKeys[0];
+      if (!startKey) return;
+      setFocusedKey(startKey);
+      lastFocusedKeyRef.current = startKey;
+      lastFolderFocusRef.current.set(currentFolderId, startKey);
+      setSelected([startKey]);
+      setSelectAnchor(startKey);
+      focusOrScheduleKey(startKey, "auto");
       return;
     }
 
-    // Pre-expand progressive render window when arrowing near the bottom of mounted nodes.
-    if (
-      (e.key === "ArrowDown" || e.key === "ArrowRight") &&
-      idx >= nodes.length - 15 &&
-      renderLimit < totalDisplayCount
-    ) {
-      setRenderLimit((n) => Math.min(totalDisplayCount, n + INITIAL_RENDER_BATCH));
-    }
+    const targetKey =
+      virtualNavRef.current?.stepArrow(e.key as ArrowKey, currentKey, visibleKeys) ?? currentKey;
+    if (!targetKey) return;
 
-    // Resolve target node: O(1) for lists/horizontal, O(cols) for grid rows (no layout thrashing)
-    let target: HTMLElement | undefined;
-    if (layout === "details") {
-      // 1-column list view: strictly linear
-      if (e.key === "ArrowRight" || e.key === "ArrowDown") target = nodes[idx + 1] ?? nodes[idx];
-      else if (e.key === "ArrowLeft" || e.key === "ArrowUp") target = nodes[idx - 1] ?? nodes[idx];
-    } else {
-      // Grid view: Left/Right linear O(1)
-      if (e.key === "ArrowRight") target = nodes[idx + 1] ?? nodes[idx];
-      else if (e.key === "ArrowLeft") target = nodes[idx - 1] ?? nodes[idx];
-      else {
-        // Fast row-stepping: scan only adjacent row items via offsetTop/offsetLeft
-        const curr = nodes[idx];
-        const currTop = curr.offsetTop;
-        const currLeft = curr.offsetLeft;
-
-        if (e.key === "ArrowDown") {
-          let nextRowStart = -1;
-          for (let i = idx + 1; i < nodes.length; i++) {
-            if (nodes[i].offsetTop > currTop + 4) {
-              nextRowStart = i;
-              break;
-            }
-          }
-          if (nextRowStart !== -1) {
-            const nextRowTop = nodes[nextRowStart].offsetTop;
-            target = nodes[nextRowStart];
-            let bestDiff = Math.abs(target.offsetLeft - currLeft);
-            for (let i = nextRowStart + 1; i < nodes.length && Math.abs(nodes[i].offsetTop - nextRowTop) <= 4; i++) {
-              const diff = Math.abs(nodes[i].offsetLeft - currLeft);
-              if (diff < bestDiff) {
-                bestDiff = diff;
-                target = nodes[i];
-              }
-            }
-          }
-        } else if (e.key === "ArrowUp") {
-          let prevRowEnd = -1;
-          for (let i = idx - 1; i >= 0; i--) {
-            if (nodes[i].offsetTop < currTop - 4) {
-              prevRowEnd = i;
-              break;
-            }
-          }
-          if (prevRowEnd !== -1) {
-            const prevRowTop = nodes[prevRowEnd].offsetTop;
-            target = nodes[prevRowEnd];
-            let bestDiff = Math.abs(target.offsetLeft - currLeft);
-            for (let i = prevRowEnd - 1; i >= 0 && Math.abs(nodes[i].offsetTop - prevRowTop) <= 4; i--) {
-              const diff = Math.abs(nodes[i].offsetLeft - currLeft);
-              if (diff < bestDiff) {
-                bestDiff = diff;
-                target = nodes[i];
-              }
-            }
-          }
-        }
-      }
-    }
-    if (!target) {
-      if ((e.key === "ArrowDown" || e.key === "ArrowRight") && renderLimit < totalDisplayCount) {
-        const nextVisIdx = visibleKeys.indexOf(keyOf(nodes[idx])) + 1;
-        const nextKey = visibleKeys[nextVisIdx];
-        if (nextKey) {
-          pendingRestoreKeyRef.current = nextKey;
-          setFocusedKey(nextKey);
-          lastFocusedKeyRef.current = nextKey;
-          lastFolderFocusRef.current.set(currentFolderId, nextKey);
-          setSelected([nextKey]);
-          setSelectAnchor(nextKey);
-          setRenderLimit((n) => Math.min(totalDisplayCount, n + INITIAL_RENDER_BATCH));
-        }
-      }
-      return;
-    }
-    target.focus();
-    const tkey = keyOf(target);
-    setFocusedKey(tkey);
-    lastFocusedKeyRef.current = tkey;
-    lastFolderFocusRef.current.set(currentFolderId, tkey);
+    setFocusedKey(targetKey);
+    lastFocusedKeyRef.current = targetKey;
+    lastFolderFocusRef.current.set(currentFolderId, targetKey);
+    focusOrScheduleKey(targetKey, "auto");
 
     if (e.shiftKey) {
-      // Extend the range from the anchor (seed it from the current entry if unset).
-      const anchorKey = selectAnchor ?? keyOf(nodes[idx]);
-      const aIdx = nodes.findIndex((n) => keyOf(n) === anchorKey);
-      const tIdx = nodes.indexOf(target);
-      if (aIdx >= 0) {
+      const anchorKey = selectAnchor ?? currentKey;
+      const aIdx = visibleKeys.indexOf(anchorKey);
+      const tIdx = visibleKeys.indexOf(targetKey);
+      if (aIdx >= 0 && tIdx >= 0) {
         const [lo, hi] = aIdx < tIdx ? [aIdx, tIdx] : [tIdx, aIdx];
-        setSelected(nodes.slice(lo, hi + 1).map(keyOf));
+        setSelected(visibleKeys.slice(lo, hi + 1));
         setSelectAnchor(anchorKey);
       } else {
-        setSelected([tkey]);
-        setSelectAnchor(tkey);
+        setSelected([targetKey]);
+        setSelectAnchor(targetKey);
       }
     } else if (e.ctrlKey || e.metaKey) {
       // Move focus only — keep the existing selection + anchor (Ctrl+Space toggles).
     } else {
-      setSelected([tkey]);
-      setSelectAnchor(tkey);
+      setSelected([targetKey]);
+      setSelectAnchor(targetKey);
     }
   };
 
@@ -2605,158 +2456,6 @@ export function DriveApp({
       if (folder) setFolderDetail(folder);
     }
   };
-
-  function renderItems(collapsed: Collapsed, includeFolders = true, maxItems?: number) {
-    const { list, counts } = collapsed;
-    const isXl = layout === "xl";
-    const sectionNonMedia = isXl
-      ? list.filter((item) => {
-          const ft = fileTypeFor(item);
-          return !(ft.id === "video" || ft.id === "image");
-        })
-      : [];
-    const limitedNonMedia =
-      maxItems !== undefined ? sectionNonMedia.slice(0, maxItems) : sectionNonMedia;
-    const shown = maxItems !== undefined ? list.slice(0, maxItems) : list;
-    const rawMediaFiles = isXl
-      ? list.filter((item) => {
-          const ft = fileTypeFor(item);
-          return ft.id === "video" || ft.id === "image";
-        })
-      : shown;
-    const mediaLimit =
-      isXl && maxItems !== undefined
-        ? Math.max(0, maxItems - limitedNonMedia.length)
-        : undefined;
-    const mediaFiles =
-      mediaLimit !== undefined ? rawMediaFiles.slice(0, mediaLimit) : rawMediaFiles;
-
-    // Shared props for every file-cell component (grid card, tile, content row, list item).
-    const showWatchFolder = view === "watched";
-    const cell = (item: DriveFile) => ({
-      item,
-      tags,
-      tagMap,
-      onStar: stableOnStar,
-      onMenu: stableOnMenu,
-      onOpen: stableOnOpen,
-      onSelect: stableOnSelect,
-      onDetail: stableOnDetail,
-      versionCount: counts.get(item.familyKey),
-      onPickFamily: stableOnPickFamily,
-      selected: selectedSet.has(ik(item.id)),
-      focused: activeRovingKey === ik(item.id),
-      onSelectToggle: stableOnToggle,
-      showExtensions: prefs.showExtensions,
-      showDetails: prefs.showDetailItems,
-      folderName: showWatchFolder
-        ? (item.folderId != null ? folderMap.get(item.folderId)?.name ?? null : null)
-        : undefined,
-      onJumpToFolder: showWatchFolder ? stableJumpToFolder : undefined,
-    });
-
-    // Folders render as compact cards above the items in every layout except Details,
-    // where they become table rows interleaved with the file rows.
-    const folderBlock =
-      includeFolders && layout !== "details" ? renderFoldersGrid(limitedNonMedia) : null;
-
-    if (layout === "details") {
-      const sortHead = (key: string, label: string, cls?: string, defOrder: "asc" | "desc" = "asc") => (
-        <button
-          className={cls}
-          onClick={() => {
-            if (sort === key) setSortOrder((o) => (o === "asc" ? "desc" : "asc"));
-            else {
-              setSort(key, defOrder);
-            }
-          }}
-        >
-          {label}{" "}
-          {sort === key && (
-            <Icon
-              name="chevdown"
-              size={13}
-              style={{
-                transform: sortOrder === "asc" ? "rotate(180deg)" : "none",
-                transition: "transform 0.2s",
-                display: "inline-block",
-                marginLeft: "4px",
-              }}
-            />
-          )}
-        </button>
-      );
-      return (
-        <div className="list">
-          <div className="list-head">
-            {sortHead("name", "Name", undefined, "asc")}
-            {sortHead("modified", "Modified", "h-mod", "desc")}
-            {sortHead("size", "Size", "h-size", "desc")}
-            <span className="hide-mob">Type</span>
-            <span></span>
-          </div>
-          {includeFolders &&
-            currentFolders.map((folder) => (
-              <FolderRow key={`folder-${folder.id}`} {...folderCell(folder)} />
-            ))}
-          {shown.map((item) => (
-            <FileRow key={item.id} {...cell(item)} />
-          ))}
-        </div>
-      );
-    }
-
-    if (layout === "list") {
-      return (
-        <>
-          {folderBlock}
-          <div className="list-flow">
-            {shown.map((item) => (
-              <FileListItem key={item.id} {...cell(item)} />
-            ))}
-          </div>
-        </>
-      );
-    }
-
-    if (layout === "tiles") {
-      return (
-        <>
-          {folderBlock}
-          <div className="tiles">
-            {shown.map((item) => (
-              <FileTile key={item.id} {...cell(item)} />
-            ))}
-          </div>
-        </>
-      );
-    }
-
-    if (layout === "content") {
-      return (
-        <>
-          {folderBlock}
-          <div className="content-rows">
-            {shown.map((item) => (
-              <FileContent key={item.id} {...cell(item)} />
-            ))}
-          </div>
-        </>
-      );
-    }
-
-    // Icon grids: xl / large / medium / small — same card, CSS sizes by data-layout.
-    return (
-      <>
-        {folderBlock}
-        <div className="grid" data-layout={layout}>
-          {mediaFiles.map((item) => (
-            <FileCard key={item.id} {...cell(item)} />
-          ))}
-        </div>
-      </>
-    );
-  }
 
   // A single selected entry (file OR folder) drives the persistent details pane.
   const singleKey = selected.length === 1 ? selected[0] : null;
@@ -3233,24 +2932,49 @@ export function DriveApp({
           )}
           {!loadingScope && items.length === 0 && currentFolders.length === 0 ? (
             <EmptyState view={view} query={query} />
-          ) : renderedGroups ? (
-            <>
-              {/* folders once, above the grouped sections (each section is files only) */}
-              {renderFoldersGrid(nonMediaFiles.slice(0, renderLimit))}
-              {renderedGroups.map((g, idx) => (
-                <div key={g.label}>
-                  <div className="section-h">
-                    {g.label}{" "}
-                    <span className="section-count">
-                      {groupedCollapsed?.[idx]?.list.length ?? g.list.length}
-                    </span>
-                  </div>
-                  {renderItems(g, false)}
-                </div>
-              ))}
-            </>
           ) : (
-            renderItems(collapsedItems, true, renderLimit)
+            <VirtualizedDriveView
+              scrollElementRef={contentRef}
+              layout={layout}
+              compact={prefs.compact}
+              currentFolders={currentFolders}
+              collapsedItems={collapsedItems}
+              groupedCollapsed={groupedCollapsed}
+              nonMediaFiles={nonMediaFiles}
+              mediaFiles={navList}
+              tags={tags}
+              tagMap={tagMap}
+              folderMap={folderMap}
+              selectedSet={selectedSet}
+              activeRovingKey={activeRovingKey}
+              showExtensions={prefs.showExtensions}
+              showDetails={prefs.showDetailItems}
+              showWatchFolder={view === "watched"}
+              sort={sort}
+              sortOrder={sortOrder}
+              onToggleSort={toggleSortColumn}
+              statOf={statOf}
+              hasMore={scopeState.hasMore}
+              onApproachEnd={loadMoreServerItems}
+              scrollHeaderKey={
+                (view === "all" && currentFolderId === null && !query ? continueWatchingDisplay.length : 0) +
+                (view === "trash" ? 1000 : 0)
+              }
+              onStarItem={stableOnStar}
+              onMenuItem={stableOnMenu}
+              onOpenItem={stableOnOpen}
+              onSelectItem={stableOnSelect}
+              onDetailItem={stableOnDetail}
+              onToggleItem={stableOnToggle}
+              onPickFamily={stableOnPickFamily}
+              onJumpToFolder={view === "watched" ? stableJumpToFolder : undefined}
+              onOpenFolder={stableFolderOpen}
+              onMenuFolder={stableFolderMenu}
+              onSelectFolder={stableFolderSelect}
+              onDetailFolder={stableFolderDetail}
+              onToggleFolder={stableFolderToggle}
+              navHandleRef={virtualNavRef}
+            />
           )}
           <div ref={loadMoreSentinelRef} style={{ height: 1 }} aria-hidden />
           {scopeState.hasMore && (
