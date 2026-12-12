@@ -140,7 +140,7 @@ services:
       VIDEO_PRESET: veryfast            # x264 speed/size; veryfast keeps the 2-core box responsive (medium pins it for >1h)
       VIDEO_MIN_COMPRESS_MB: "20"       # skip files smaller than this
       VIDEO_TRANSCODE_CONCURRENCY: "1"  # parallel ffmpeg jobs (CPU-heavy)
-      VIDEO_TRANSCODE_THREADS: "0"      # 0 = ffmpeg auto (all cores); 1-2 = leave a core free. We also `nice` it.
+      VIDEO_TRANSCODE_THREADS: ${VIDEO_TRANSCODE_THREADS:-1} # 1 leaves a core free for live streaming on a 2-core VPS
       COMPRESSED_MAX_SIZE_GB: "6"       # LRU-cap the compressed dir at 6 GB (same as CACHE_MAX_SIZE_GB)
                                          # so persistent transcodes can't fill the 25 GB disk. 0 = keep forever.
       # --- background subtitle generation (CapCut Web / Groq Whisper STT + translation) ---

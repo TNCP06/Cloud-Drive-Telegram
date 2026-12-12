@@ -25,7 +25,7 @@ export async function GET(
   // Cover = thumbnail of the item's FIRST part (album = smallest channel_msg_id).
   // Combined with authorization check in a single query to eliminate pool lock contention.
   const rs = await db.execute({
-    sql: `SELECT i.is_private AS is_private, i.deleted_at AS deleted_at, t.mime AS mime, t.data AS data
+    sql: `SELECT i.is_private AS is_private, i.deleted_at AS deleted_at, t.mime AS mime, t.source AS source, t.data AS data
           FROM items i
           JOIN parts p ON p.item_id = i.id
           JOIN thumbnails t ON t.part_id = p.id
