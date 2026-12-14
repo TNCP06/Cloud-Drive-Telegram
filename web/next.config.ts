@@ -14,7 +14,7 @@ const nextConfig: NextConfig = {
   // never be bundled. Kept unconditional: the demo's `import()` in lib/db.ts is dead code
   // in the Docker build, but webpack still walks it, and bundling it there would break a
   // build that has nothing to do with the demo.
-  serverExternalPackages: ["@electric-sql/pglite"],
+  serverExternalPackages: ["@electric-sql/pglite", "sharp"],
 
   // Vercel only ships files it can trace; the .wasm/.data blobs are opened by path.
   ...(demo
