@@ -205,6 +205,7 @@ function useQuantizedVirtualizer<
 ) {
   const [, rerender] = useReducer((x: number) => x + 1, 0);
   const lastSliceKeyRef = useRef("");
+  const lastLayoutSigRef = useRef("");
   const userOnChangeRef = useRef(options.onChange);
   userOnChangeRef.current = options.onChange;
   const scrollMarginRef = useRef(scrollMargin);
@@ -220,12 +221,17 @@ function useQuantizedVirtualizer<
       const first = vItems[0]?.index ?? -1;
       const last = vItems[vItems.length - 1]?.index ?? -1;
       const total = Math.round(inst.getTotalSize());
+      const sm = scrollMarginRef.current;
+      const firstStart = vItems[0] ? Math.round(vItems[0].start - sm) : 0;
+      const lastStart = vItems[vItems.length - 1] ? Math.round(vItems[vItems.length - 1].start - sm) : 0;
+      const layoutSig = `${total}:${first}:${last}:${firstStart}:${lastStart}`;
       const wrapper = wrapperRef.current;
-      if (wrapper) {
-        wrapper.style.height = `${total}px`;
-        // Reposition mounted rows directly when dynamic measurements adjust offsets
-        // so ResizeObserver commits never trigger cascading React re-renders.
-        const sm = scrollMarginRef.current;
+      if (wrapper && layoutSig !== lastLayoutSigRef.current) {
+        lastLayoutSigRef.current = layoutSig;
+        if (wrapper.style.height !== `${total}px`) {
+          wrapper.style.height = `${total}px`;
+        }
+        // Reposition mounted rows only when total/measured offsets actually shift.
         const startByIndex = new Map<number, number>();
         for (let i = 0; i < vItems.length; i++) {
           startByIndex.set(vItems[i].index, Math.round(vItems[i].start - sm));
@@ -236,7 +242,8 @@ function useQuantizedVirtualizer<
           const idx = Number(el.dataset.index);
           const nextTop = startByIndex.get(idx);
           if (nextTop !== undefined) {
-            el.style.top = `${nextTop}px`;
+            const topPx = `${nextTop}px`;
+            if (el.style.top !== topPx) el.style.top = topPx;
           }
         }
       }
@@ -658,7 +665,6 @@ export function VirtualizedDriveView({
     update();
     const ro = new ResizeObserver(update);
     ro.observe(scroller);
-    ro.observe(wrapper);
     window.addEventListener("resize", update);
     return () => {
       ro.disconnect();
@@ -832,6 +838,8 @@ export function VirtualizedDriveView({
 
   // Overscan + block quantization tuned per layout height so each virtual window covers
   // >=500px of pre-painted buffer while keeping each mount batch small and cascade-free.
+  // Overscan + block quantization tuned per layout height so each virtual window covers
+  // a deep pre-painted buffer while keeping each mount batch small and cascade-free.
   const overscan =
     layout === "list"
       ? 16
