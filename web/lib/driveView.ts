@@ -45,7 +45,8 @@ function sizeBucket(bytes: number): string {
 export function buildGroups(
   list: DriveFile[],
   key: GroupKey,
-  tags: Tag[]
+  tags: Tag[],
+  useUtcDates = false
 ): { label: string; items: DriveFile[] }[] | null {
   if (key === "none") return null;
   const groups = new Map<string, DriveFile[]>();
@@ -56,7 +57,7 @@ export function buildGroups(
   };
 
   if (key === "modified") {
-    list.forEach((f) => push(relGroup(f.modified), f));
+    list.forEach((f) => push(relGroup(f.modified, useUtcDates), f));
     const order = ["Today", "Yesterday", "This week", "This month", "Older"];
     return order.filter((g) => groups.has(g)).map((g) => ({ label: g, items: groups.get(g)! }));
   }

@@ -27,12 +27,15 @@ const DATE_YEAR_FMT = new Intl.DateTimeFormat("en-US", {
   year: "numeric",
 });
 
-// Cache today's midnight boundary for up to 1s so tight grid renders (hundreds of cards)
-// avoid constructing `new Date()` + calendar strings per card.
+// Cache today's midnight boundary (local and UTC separately) for up to 1s so tight
+// grid renders avoid constructing `new Date()` + calendar strings per card.
 let _dayStamp = 0;
 let _todayStart = 0;
 let _yestStart = 0;
 let _curYear = 0;
+let _utcDayStamp = 0;
+let _utcTodayStart = 0;
+let _utcYestStart = 0;
 
 function getDayBounds(nowMs: number) {
   if (nowMs - _dayStamp > 1000 || _todayStart === 0) {
@@ -43,6 +46,16 @@ function getDayBounds(nowMs: number) {
     _dayStamp = nowMs;
   }
   return { todayStart: _todayStart, yestStart: _yestStart, curYear: _curYear };
+}
+
+function getUtcDayBounds(nowMs: number) {
+  if (nowMs - _utcDayStamp > 1000 || _utcTodayStart === 0) {
+    const now = new Date(nowMs);
+    _utcTodayStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    _utcYestStart = _utcTodayStart - 86400000;
+    _utcDayStamp = nowMs;
+  }
+  return { todayStart: _utcTodayStart, yestStart: _utcYestStart };
 }
 
 export function fmtDate(ts: number): string {
@@ -58,9 +71,9 @@ export function fmtDate(ts: number): string {
   return d.getFullYear() === curYear ? DATE_FMT.format(d) : DATE_YEAR_FMT.format(d);
 }
 
-export function relGroup(ts: number): string {
+export function relGroup(ts: number, utc = false): string {
   const nowMs = Date.now();
-  const { todayStart, yestStart } = getDayBounds(nowMs);
+  const { todayStart, yestStart } = utc ? getUtcDayBounds(nowMs) : getDayBounds(nowMs);
   if (ts >= todayStart && ts < todayStart + 86400000) return "Today";
   if (ts >= yestStart && ts < todayStart) return "Yesterday";
   const diff = (nowMs - ts) / 86400000;

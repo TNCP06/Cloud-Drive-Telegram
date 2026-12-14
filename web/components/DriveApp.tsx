@@ -1199,11 +1199,25 @@ export function DriveApp({
   }, [view, currentFolderId, folderMap]);
 
   /* ---- section grouping (explicit "Group by", or the Recent view's date default) ---- */
-  const grouped = useMemo(() => {
-    if (query) return null; // never group while searching
-    const key: GroupKey = groupBy !== "none" ? groupBy : view === "recent" ? "modified" : "none";
-    return buildGroups(items, key, tags);
-  }, [items, view, query, groupBy, tags]);
+  const effectiveGroupKey: GroupKey = query
+    ? "none"
+    : groupBy !== "none"
+      ? groupBy
+      : view === "recent"
+        ? "modified"
+        : "none";
+  // Match server UTC date buckets during hydration to avoid React #418 across timezones,
+  // then switch to the browser's local calendar once mounted (skipped when already UTC).
+  const [localTzReady, setLocalTzReady] = useState(false);
+  useEffect(() => {
+    if (effectiveGroupKey === "modified" && !localTzReady && new Date().getTimezoneOffset() !== 0) {
+      setLocalTzReady(true);
+    }
+  }, [effectiveGroupKey, localTzReady]);
+  const grouped = useMemo(
+    () => buildGroups(items, effectiveGroupKey, tags, !localTzReady),
+    [items, effectiveGroupKey, tags, localTzReady]
+  );
 
   /* ---- navigation ---- */
   const go = (v: string) => {
