@@ -180,6 +180,10 @@ function getItemGridSpec(
   return getCardGridSpec(trackWidth, viewportWidth, layout, compact, false);
 }
 
+// Below this display count, native CSS `content-visibility: auto` keeps every card warm
+// without paying React mount/unmount and image re-decode churn on scroll.
+const VIRTUALIZE_THRESHOLD = 280;
+
 function chunkIntoRows<T>(list: T[], size: number): T[][] {
   const safe = Math.max(1, size);
   const out: T[][] = [];
@@ -217,6 +221,7 @@ function useQuantizedVirtualizer<
     scrollToFn: elementScroll,
     ...options,
     onChange: (inst, sync) => {
+      if (!inst.options.enabled) return;
       const vItems = inst.getVirtualItems();
       const first = vItems[0]?.index ?? -1;
       const last = vItems[vItems.length - 1]?.index ?? -1;
@@ -836,8 +841,18 @@ export function VirtualizedDriveView({
     [rows, layout, compact, itemSpec.cardWidth, showDetails]
   );
 
-  // Overscan + block quantization tuned per layout height so each virtual window covers
-  // >=500px of pre-painted buffer while keeping each mount batch small and cascade-free.
+  // Below this display count, normal CSS flow with `content-visibility: auto` outperforms
+  // row virtualization by avoiding React mount/unmount churn and image re-decode on scroll.
+  const totalDisplayCount = useMemo(
+    () =>
+      currentFolders.length +
+      (groupedCollapsed
+        ? groupedCollapsed.reduce((sum, g) => sum + g.list.length, 0)
+        : collapsedItems.list.length),
+    [currentFolders.length, groupedCollapsed, collapsedItems.list.length]
+  );
+  const shouldVirtualize = hasMore || totalDisplayCount > VIRTUALIZE_THRESHOLD;
+
   // Overscan + block quantization tuned per layout height so each virtual window covers
   // a deep pre-painted buffer while keeping each mount batch small and cascade-free.
   const overscan =
@@ -885,6 +900,7 @@ export function VirtualizedDriveView({
   const virtualizer = useQuantizedVirtualizer<HTMLDivElement, HTMLDivElement>(
     {
       count: rows.length,
+      enabled: shouldVirtualize,
       getScrollElement: () =>
         scrollElementRef.current ??
         ((wrapperRef.current?.closest(".content.scroll") as HTMLDivElement | null) ?? null),
@@ -901,25 +917,49 @@ export function VirtualizedDriveView({
 
   // Invalidate cached dynamic row heights when rows dataset, grid geometry, or density change.
   useLayoutEffect(() => {
+    if (!shouldVirtualize) return;
     virtualizer.measure();
-  }, [virtualizer, rows, itemSpec.cols, itemSpec.cardWidth, layout, compact, showDetails, showExtensions]);
+  }, [
+    shouldVirtualize,
+    virtualizer,
+    rows,
+    itemSpec.cols,
+    itemSpec.cardWidth,
+    layout,
+    compact,
+    showDetails,
+    showExtensions,
+  ]);
 
-  const virtualRows = virtualizer.getVirtualItems();
+  const virtualRows = shouldVirtualize ? virtualizer.getVirtualItems() : null;
+  const lastVirtualRowIdx =
+    virtualRows && virtualRows.length ? virtualRows[virtualRows.length - 1].index : -1;
 
   // Trigger next server page fetch before reaching the bottom when >600 items exist.
   const lastApproachedCountRef = useRef(-1);
   useEffect(() => {
-    if (!hasMore || !onApproachEnd || !virtualRows.length || !rows.length) return;
-    const lastIdx = virtualRows[virtualRows.length - 1].index;
-    if (lastIdx >= rows.length - 8 && lastApproachedCountRef.current !== rows.length) {
+    if (!shouldVirtualize || !hasMore || !onApproachEnd || lastVirtualRowIdx < 0 || !rows.length) {
+      return;
+    }
+    if (lastVirtualRowIdx >= rows.length - 8 && lastApproachedCountRef.current !== rows.length) {
       lastApproachedCountRef.current = rows.length;
       onApproachEnd();
     }
-  }, [hasMore, onApproachEnd, virtualRows, rows.length]);
+  }, [shouldVirtualize, hasMore, onApproachEnd, lastVirtualRowIdx, rows.length]);
 
   useEffect(() => {
     navHandleRef.current = {
       scrollToKey: (key, align = "auto") => {
+        if (!shouldVirtualize) {
+          const el = wrapperRef.current?.querySelector(
+            `[data-key="${CSS.escape(key)}"]`
+          ) as HTMLElement | null;
+          if (!el) return false;
+          const block =
+            align === "center" ? "center" : align === "start" ? "start" : "nearest";
+          el.scrollIntoView({ block });
+          return true;
+        }
         const hit = navIndexRef.current.keyToPos.get(key);
         if (!hit) return false;
         virtualizer.scrollToIndex(hit.vIdx, { align });
@@ -958,23 +998,56 @@ export function VirtualizedDriveView({
     return () => {
       navHandleRef.current = null;
     };
-  }, [navHandleRef, virtualizer, layout]);
+  }, [navHandleRef, virtualizer, layout, shouldVirtualize]);
 
-  const totalHeight = virtualizer.getTotalSize();
+  const renderRowContent = (row: VirtualRow) => {
+    const { selMask, focusCol } = rowSelBitmask(row, selectedSet, activeRovingKey);
+    return (
+      <MemoVirtualRow
+        row={row}
+        selMask={selMask}
+        focusCol={focusCol}
+        measured={measure.measured}
+        layout={layout}
+        tags={tags}
+        tagMap={tagMap}
+        folderMap={folderMap}
+        showExtensions={showExtensions}
+        showDetails={showDetails}
+        showWatchFolder={showWatchFolder}
+        sort={sort}
+        sortOrder={sortOrder}
+        onToggleSort={onToggleSort}
+        statOf={statOf}
+        onStarItem={onStarItem}
+        onMenuItem={onMenuItem}
+        onOpenItem={onOpenItem}
+        onSelectItem={onSelectItem}
+        onDetailItem={onDetailItem}
+        onToggleItem={onToggleItem}
+        onPickFamily={onPickFamily}
+        onJumpToFolder={onJumpToFolder}
+        onOpenFolder={onOpenFolder}
+        onMenuFolder={onMenuFolder}
+        onSelectFolder={onSelectFolder}
+        onDetailFolder={onDetailFolder}
+        onToggleFolder={onToggleFolder}
+      />
+    );
+  };
 
-  const innerList = (
+  const innerList = shouldVirtualize ? (
     <div
       ref={setWrapper}
       className="vlist-wrap"
-      style={{ height: totalHeight }}
+      style={{ height: virtualizer.getTotalSize() }}
     >
-      {virtualRows.map((vRow) => {
+      {(virtualRows ?? []).map((vRow) => {
         const row = rows[vRow.index];
         if (!row) return null;
         const shouldMeasure =
           row.kind === "folders-row" ||
           (needsDynamicItemMeasure && row.kind === "items-row");
-        const { selMask, focusCol } = rowSelBitmask(row, selectedSet, activeRovingKey);
         return (
           <div
             key={row.key}
@@ -985,39 +1058,18 @@ export function VirtualizedDriveView({
               top: Math.round(vRow.start - measure.scrollMargin),
             }}
           >
-            <MemoVirtualRow
-              row={row}
-              selMask={selMask}
-              focusCol={focusCol}
-              measured={measure.measured}
-              layout={layout}
-              tags={tags}
-              tagMap={tagMap}
-              folderMap={folderMap}
-              showExtensions={showExtensions}
-              showDetails={showDetails}
-              showWatchFolder={showWatchFolder}
-              sort={sort}
-              sortOrder={sortOrder}
-              onToggleSort={onToggleSort}
-              statOf={statOf}
-              onStarItem={onStarItem}
-              onMenuItem={onMenuItem}
-              onOpenItem={onOpenItem}
-              onSelectItem={onSelectItem}
-              onDetailItem={onDetailItem}
-              onToggleItem={onToggleItem}
-              onPickFamily={onPickFamily}
-              onJumpToFolder={onJumpToFolder}
-              onOpenFolder={onOpenFolder}
-              onMenuFolder={onMenuFolder}
-              onSelectFolder={onSelectFolder}
-              onDetailFolder={onDetailFolder}
-              onToggleFolder={onToggleFolder}
-            />
+            {renderRowContent(row)}
           </div>
         );
       })}
+    </div>
+  ) : (
+    <div ref={setWrapper} className="vlist-static">
+      {rows.map((row) => (
+        <div key={row.key} className="vrow-static">
+          {renderRowContent(row)}
+        </div>
+      ))}
     </div>
   );
 

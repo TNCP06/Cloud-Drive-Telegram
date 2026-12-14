@@ -2737,13 +2737,21 @@ body:has(.viewer) .fup { display: none; }
   position: relative;
   width: 100%;
 }
+.vlist-static {
+  width: 100%;
+}
 .vrow {
   position: absolute;
   left: 0;
   width: 100%;
   display: flow-root;
 }
-.vlist-wrap .section-h {
+.vrow-static {
+  width: 100%;
+  display: flow-root;
+}
+.vlist-wrap .section-h,
+.vlist-static .section-h {
   margin: 0;
   padding: 16px 2px 10px;
 }
@@ -2758,8 +2766,10 @@ body:has(.viewer) .fup { display: none; }
   contain-intrinsic-size: none;
   contain: layout style;
 }
-.vlist-wrap .litem { height: 34px; }
-.vlist-wrap .grid.folders { margin-bottom: 0; }
+.vlist-wrap .litem,
+.vlist-static .litem { height: 34px; }
+.vlist-wrap .grid.folders,
+.vlist-static .grid.folders { margin-bottom: 0; }
 .watch-inline-pill {
   display: inline-flex;
   align-items: center;
